@@ -3,10 +3,10 @@ name: workbuddy checkin
 on:
   workflow_dispatch:
   schedule:
-    # 北京时间 09:00-12:00 / 14:00-22:00 内每小时触发, 由 gate 计算当天随机目标时间
-    - cron: '0 1,2,3,4,6,7,8,9,10,11,12,13,14 * * *'
+    # 北京时间 09:00 / 14:00 / 18:00 三个兜底触发, 覆盖 09-12 / 14-18 / 18-22
+    # 当天真正调用签到接口只会发生一次(成功后用缓存标记, 其余触发直接退出)
+    - cron: '0 1,6,10 * * *'
 
-# keepalive 需要 actions:write; checkout 需要 contents:read
 permissions:
   contents: read
   actions: write
@@ -18,9 +18,20 @@ concurrency:
 jobs:
   checkin:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@v6
+
+      - name: date
+        id: date
+        run: echo "day=$(TZ=Asia/Shanghai date +%Y%m%d)" >> "$GITHUB_OUTPUT"
+
+      - name: restore today's done marker
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .checkin-done
+          key: wb-checkin-${{ steps.date.outputs.day }}
 
       - name: validate secret
         env:
@@ -33,6 +44,7 @@ jobs:
 
       - name: pick today's random slot
         id: gate
+        if: steps.cache.outputs.cache-hit != 'true'
         env:
           FORCE: ${{ github.event_name == 'workflow_dispatch' }}
         run: |
@@ -52,17 +64,17 @@ jobs:
           else:
               target = today.replace(hour=14) + datetime.timedelta(minutes=minute - 180)
 
-          # 允许整点边界(12:00 / 22:00)作为延迟补跑
           morning = (9 <= now.hour < 12) or (now.hour == 12 and now.minute < 1)
           afternoon = (14 <= now.hour < 22) or (now.hour == 22 and now.minute < 1)
           in_window = morning or afternoon
 
           force = os.environ.get("FORCE") == "true"
-          upcoming = target < now + datetime.timedelta(hours=1)
+          # 当前触发可以等到目标(最多提前 4 小时); 目标已过则直接补跑
+          upcoming = target < now + datetime.timedelta(hours=4)
           skip = 0 if (force or (in_window and (now >= target or upcoming))) else 1
           delay = 0
           if not force and now < target:
-              delay = min(3600, max(0, int((target - now).total_seconds())))
+              delay = min(4 * 3600, max(0, int((target - now).total_seconds())))
 
           print("target=%s now=%s in_window=%s force=%s skip=%d delay=%ds" % (
               target.strftime("%H:%M"), now.strftime("%H:%M"), in_window, force, skip, delay))
@@ -75,27 +87,8 @@ jobs:
                   target.strftime("%H:%M"), now.strftime("%H:%M"), "是" if skip == 0 else "否"))
           PY
 
-      - name: check today's status
-        id: status
-        if: steps.gate.outputs.skip == '0'
-        continue-on-error: true
-        env:
-          ACCOUNTS: ${{ secrets.WORKBUDDY_ACCOUNTS }}
-        run: |
-          config="$(jq -n --arg accounts "$ACCOUNTS" '{accounts:$accounts, status_only:true}')"
-          echo "$config" | python3 -X utf8 channels/workbuddy/channel.py | tee /tmp/status.log
-          result="$(grep '^__CHECKIN_RESULT__' /tmp/status.log | tail -n 1 | sed 's/^__CHECKIN_RESULT__//')"
-          if echo "$result" | jq -e '.data.checked_in == true' >/dev/null 2>&1; then
-            checked="true"
-          elif echo "$result" | jq -e '.data.checked_in == false' >/dev/null 2>&1; then
-            checked="false"
-          else
-            checked="unknown"
-          fi
-          echo "checked=$checked" >> "$GITHUB_OUTPUT"
-
       - name: wait for random slot
-        if: steps.gate.outputs.skip == '0' && steps.status.outputs.checked == 'false' && steps.gate.outputs.delay != '0'
+        if: steps.gate.outputs.skip == '0' && steps.gate.outputs.delay != '0'
         env:
           DELAY: ${{ steps.gate.outputs.delay }}
         run: |
@@ -108,7 +101,8 @@ jobs:
           PY
 
       - name: run workbuddy checkin
-        if: steps.gate.outputs.skip == '0' && steps.status.outputs.checked != 'true'
+        id: checkin
+        if: steps.gate.outputs.skip == '0'
         env:
           ACCOUNTS: ${{ secrets.WORKBUDDY_ACCOUNTS }}
           WXPUSHER_APP_TOKEN: ${{ secrets.WXPUSHER_APP_TOKEN }}
@@ -133,6 +127,19 @@ jobs:
             echo "::error::签到失败: $(echo "$result" | jq -r '.message')"
             exit 1
           fi
+
+      - name: mark done
+        if: steps.gate.outputs.skip == '0' && steps.checkin.outcome == 'success'
+        run: |
+          mkdir -p .checkin-done
+          date > .checkin-done/done
+
+      - name: save done marker
+        if: steps.gate.outputs.skip == '0' && steps.checkin.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: .checkin-done
+          key: wb-checkin-${{ steps.date.outputs.day }}
 
       - name: keep alive
         if: always() && github.event_name == 'schedule'
