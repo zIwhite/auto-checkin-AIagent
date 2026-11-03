@@ -3,9 +3,12 @@ name: workbuddy checkin
 on:
   workflow_dispatch:
   schedule:
-    # 北京时间 09:00 / 14:00 / 18:00 三个触发点; 随机目标 09:00-13:00
-    # 13:00-22:00 的触发仅作为延迟/漏跑时的兜底补跑, 成功后用当日缓存阻止重复调用
-    - cron: '0 1,6,10 * * *'
+    # 10 个固定时间, 按日期轮换; 到点立即签到, 不再 sleep
+    # 北京时间: 09:00 09:25 09:50 10:15 10:40 11:05 11:30 11:55 12:20 12:45
+    - cron: '0,25,50 1 * * *'
+    - cron: '15,40 2 * * *'
+    - cron: '5,30,55 3 * * *'
+    - cron: '20,45 4 * * *'
 
 permissions:
   contents: read
@@ -18,7 +21,7 @@ concurrency:
 jobs:
   checkin:
     runs-on: ubuntu-latest
-    timeout-minutes: 300
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
 
@@ -42,68 +45,36 @@ jobs:
             exit 1
           fi
 
-      - name: pick today's random slot
+      - name: pick today's fixed slot
         id: gate
         if: steps.cache.outputs.cache-hit != 'true'
         env:
           FORCE: ${{ github.event_name == 'workflow_dispatch' }}
         run: |
           python3 - <<'PY'
-          import datetime, hashlib, os
+          import datetime, os
           from zoneinfo import ZoneInfo
 
           tz = ZoneInfo("Asia/Shanghai")
           now = datetime.datetime.now(tz)
           today = now.replace(hour=0, minute=0, second=0, microsecond=0)
-          seed = int(hashlib.sha256(("workbuddy-" + today.strftime("%Y-%m-%d")).encode()).hexdigest(), 16)
 
-          # 随机目标: 09:00-13:00 (240 分钟)
-          minute = seed % 240
-          target = today.replace(hour=9) + datetime.timedelta(minutes=minute)
-
-          # 09:00-13:00 是随机窗口; 13:00-22:00 只作为延迟/漏跑时的兜底补跑
-          in_target = 9 <= now.hour < 13
-          fallback = 13 <= now.hour < 22
+          # 10 个固定时间, 按一年中的第几天轮换
+          slot_minutes = [0, 25, 50, 75, 100, 125, 150, 175, 200, 225]
+          slot_index = today.timetuple().tm_yday % 10
+          slot = today.replace(hour=9) + datetime.timedelta(minutes=slot_minutes[slot_index])
 
           force = os.environ.get("FORCE") == "true"
-          upcoming = target < now + datetime.timedelta(hours=4)
-          fallback_run = False
-          delay = 0
-          if force:
-              skip = 0
-          elif in_target and (now >= target or upcoming):
-              skip = 0
-              if now < target:
-                  delay = min(4 * 3600, max(0, int((target - now).total_seconds())))
-          elif fallback and now >= target:
-              skip = 0
-              fallback_run = True
-          else:
-              skip = 1
+          skip = 0 if (force or now >= slot) else 1
 
-          print("target=%s now=%s in_target=%s fallback=%s force=%s skip=%d delay=%ds" % (
-              target.strftime("%H:%M"), now.strftime("%H:%M"), in_target, fallback_run, force, skip, delay))
+          print("slot=%s now=%s force=%s skip=%d" % (
+              slot.strftime("%H:%M"), now.strftime("%H:%M"), force, skip))
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
               f.write("skip=%d\n" % skip)
-              f.write("delay=%d\n" % delay)
-              f.write("target=%s\n" % target.strftime("%H:%M"))
+              f.write("slot=%s\n" % slot.strftime("%H:%M"))
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
-              f.write("- 今日随机目标: %s, 当前: %s, 本次执行: %s%s\n" % (
-                  target.strftime("%H:%M"), now.strftime("%H:%M"),
-                  "是" if skip == 0 else "否", "（兜底补跑）" if fallback_run else ""))
-          PY
-
-      - name: wait for random slot
-        if: steps.gate.outputs.skip == '0' && steps.gate.outputs.delay != '0'
-        env:
-          DELAY: ${{ steps.gate.outputs.delay }}
-        run: |
-          python3 - <<'PY'
-          import os, time
-          delay = int(os.environ.get("DELAY") or "0")
-          print("等待 %d 秒到达今日随机时间" % delay)
-          if delay > 0:
-              time.sleep(delay)
+              f.write("- 今日固定时间: %s, 当前: %s, 本次执行: %s\n" % (
+                  slot.strftime("%H:%M"), now.strftime("%H:%M"), "是" if skip == 0 else "否"))
           PY
 
       - name: run workbuddy checkin
