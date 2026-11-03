@@ -3,8 +3,9 @@ name: trae checkin
 on:
   workflow_dispatch:
   schedule:
-    # 北京时间 09:00-12:00 / 14:00-22:00 内每小时触发, 用每日缓存保证只真正执行一次签到
-    - cron: '0 1,2,3,4,6,7,8,9,10,11,12,13,14 * * *'
+    # 北京时间 09:00 / 14:00 / 18:00 三个触发点; 随机目标 09:00-13:00
+    # 13:00-22:00 的触发仅作为延迟/漏跑时的兜底补跑, 成功后用当日缓存阻止重复调用
+    - cron: '0 1,6,10 * * *'
 
 permissions:
   contents: read
@@ -56,33 +57,40 @@ jobs:
           today = now.replace(hour=0, minute=0, second=0, microsecond=0)
           seed = int(hashlib.sha256(("trae-" + today.strftime("%Y-%m-%d")).encode()).hexdigest(), 16)
 
-          # 09:00-12:00 (180 分钟) + 14:00-22:00 (480 分钟), 共 660 分钟
-          minute = seed % 660
-          if minute < 180:
-              target = today.replace(hour=9) + datetime.timedelta(minutes=minute)
-          else:
-              target = today.replace(hour=14) + datetime.timedelta(minutes=minute - 180)
+          # 随机目标: 09:00-13:00 (240 分钟)
+          minute = seed % 240
+          target = today.replace(hour=9) + datetime.timedelta(minutes=minute)
 
-          morning = (9 <= now.hour < 12) or (now.hour == 12 and now.minute < 1)
-          afternoon = (14 <= now.hour < 22) or (now.hour == 22 and now.minute < 1)
-          in_window = morning or afternoon
+          # 09:00-13:00 是随机窗口; 13:00-22:00 只作为延迟/漏跑时的兜底补跑
+          in_target = 9 <= now.hour < 13
+          fallback = 13 <= now.hour < 22
 
           force = os.environ.get("FORCE") == "true"
           upcoming = target < now + datetime.timedelta(hours=4)
-          skip = 0 if (force or (in_window and (now >= target or upcoming))) else 1
+          fallback_run = False
           delay = 0
-          if not force and now < target:
-              delay = min(4 * 3600, max(0, int((target - now).total_seconds())))
+          if force:
+              skip = 0
+          elif in_target and (now >= target or upcoming):
+              skip = 0
+              if now < target:
+                  delay = min(4 * 3600, max(0, int((target - now).total_seconds())))
+          elif fallback and now >= target:
+              skip = 0
+              fallback_run = True
+          else:
+              skip = 1
 
-          print("target=%s now=%s in_window=%s force=%s skip=%d delay=%ds" % (
-              target.strftime("%H:%M"), now.strftime("%H:%M"), in_window, force, skip, delay))
+          print("target=%s now=%s in_target=%s fallback=%s force=%s skip=%d delay=%ds" % (
+              target.strftime("%H:%M"), now.strftime("%H:%M"), in_target, fallback_run, force, skip, delay))
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
               f.write("skip=%d\n" % skip)
               f.write("delay=%d\n" % delay)
               f.write("target=%s\n" % target.strftime("%H:%M"))
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
-              f.write("- 今日随机目标: %s, 当前: %s, 本次执行: %s\n" % (
-                  target.strftime("%H:%M"), now.strftime("%H:%M"), "是" if skip == 0 else "否"))
+              f.write("- 今日随机目标: %s, 当前: %s, 本次执行: %s%s\n" % (
+                  target.strftime("%H:%M"), now.strftime("%H:%M"),
+                  "是" if skip == 0 else "否", "（兜底补跑）" if fallback_run else ""))
           PY
 
       - name: wait for random slot
