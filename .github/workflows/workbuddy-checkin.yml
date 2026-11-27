@@ -83,6 +83,14 @@ jobs:
                   slot.strftime("%H:%M"), now.strftime("%H:%M"), "是" if skip == 0 else "否"))
           PY
 
+      - name: restore alert sent marker
+        id: alertcache
+        if: steps.gate.outputs.skip == '0'
+        uses: actions/cache/restore@v4
+        with:
+          path: .alert-sent
+          key: wb-alert-${{ steps.date.outputs.day }}
+
       - name: run workbuddy checkin
         id: checkin
         if: steps.gate.outputs.skip == '0'
@@ -90,6 +98,8 @@ jobs:
           ACCOUNTS: ${{ secrets.WORKBUDDY_ACCOUNTS }}
           WXPUSHER_APP_TOKEN: ${{ secrets.WXPUSHER_APP_TOKEN }}
           WXPUSHER_UID: ${{ secrets.WXPUSHER_UID }}
+          # 今日已推过失败告警时, 不再重复推送(避免一天 10 条刷屏)
+          ALERT_SUPPRESS: ${{ steps.alertcache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           jq -n \
             --arg accounts "$ACCOUNTS" \
@@ -123,6 +133,19 @@ jobs:
         with:
           path: .checkin-done
           key: wb-checkin-${{ steps.date.outputs.day }}
+
+      - name: mark alert sent
+        if: steps.gate.outputs.skip == '0' && steps.checkin.outcome == 'failure' && steps.alertcache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p .alert-sent
+          date > .alert-sent/sent
+
+      - name: save alert sent marker
+        if: steps.gate.outputs.skip == '0' && steps.checkin.outcome == 'failure' && steps.alertcache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .alert-sent
+          key: wb-alert-${{ steps.date.outputs.day }}
 
       - name: keep alive
         if: always() && github.event_name == 'schedule'

@@ -368,10 +368,27 @@ def run(config):
             "未知" if r["after"] is None else r["after"]))
         if r["gained"] is not None:
             lines.append("  本次获得: %s" % ("0 (已签到/无增量)" if r["gained"] == 0 else "+%d" % r["gained"]))
+
+    # 401 = 令牌过期, 属于必须人工处理的情况, 单独标出来
+    auth_failed = [r["remark"] for r in results if r.get("msg") and "401" in str(r["msg"])]
+    if auth_failed:
+        title = "⚠ " + title
+        lines += [
+            "",
+            "⚠ 令牌已失效, 签到无法继续, 需人工处理:",
+            "1. 重新登录 WorkBuddy 客户端",
+            "2. 打开 %LOCALAPPDATA%\\CodeBuddyExtension\\Data\\Public\\auth\\workbuddy-desktop.info",
+            "3. 复制 accessToken 和 uid, 更新 GitHub secret WORKBUDDY_ACCOUNTS",
+            "   格式: ACCESS_TOKEN#UID#备注",
+        ]
+
     content = "\n".join(lines)
     log("\n" + content)
     if not dry:
-        wxpusher_send(config, title, content)
+        if fail_count > 0 and str(os.environ.get("ALERT_SUPPRESS") or "").strip() == "1":
+            log("今日已推送过失败告警, 本次跳过推送")
+        else:
+            wxpusher_send(config, title, content)
 
     # 上报各账号令牌有效期与积分余额, 平台在任务列表对应列展示
     expires_info = [{"label": r["remark"], "expires_at": r["expires_at"]}
