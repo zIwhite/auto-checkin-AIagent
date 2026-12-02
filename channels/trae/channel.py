@@ -263,7 +263,6 @@ def api_status(token, device):
     root = obj.get("data") if isinstance(obj.get("data"), dict) else obj
     checked = first_value(root, ("checked_in", "checkedIn"))
     did = first_value(root, ("did_checked_in", "didCheckedIn"))
-    credits = first_value(root, ("credits", "points"))
     enable = first_value(root, ("enable", "enabled"))
     code = first_value(obj, ("code", "Code"))
     msg = first_value(obj, ("message", "msg", "Message"))
@@ -271,7 +270,6 @@ def api_status(token, device):
         "http": status, "ok": status < 400,
         "checked": as_bool(checked),
         "did_checked": as_bool(did) if did is not None else None,
-        "credits": credits,
         "enable": as_bool(enable) if enable is not None else None,
         "code": code, "msg": msg,
         "raw": text[:200],
@@ -323,8 +321,7 @@ def run_account(acc, dry):
     remark = acc["remark"]
     if dry:
         log("账号[%s] [dry-run] 跳过实际请求" % remark)
-        return {"remark": remark, "ok": None, "msg": "[dry-run] 未执行", "credits": None,
-                "expires_at": None}
+        return {"remark": remark, "ok": None, "msg": "[dry-run] 未执行", "expires_at": None}
 
     ok, access, exp, note = resolve_access(acc)
     expires_at = None
@@ -336,7 +333,7 @@ def run_account(acc, dry):
     if not ok:
         log("账号[%s] ❌ 鉴权失败: %s" % (remark, note))
         return {"remark": remark, "ok": False, "msg": "鉴权失败: %s" % note,
-                "credits": None, "expires_at": expires_at}
+                "expires_at": expires_at}
 
     log("账号[%s] 已加载(%s, 设备号 %s)" % (remark, note, acc["device"]))
     state = api_status(access, acc["device"])
@@ -345,52 +342,44 @@ def run_account(acc, dry):
         if state.get("code") in AUTH_FAIL_CODES or state.get("http") in (401, 403):
             msg = "令牌失效, 请重新登录 Trae 获取新 token"
         log("账号[%s] ❌ %s" % (remark, msg))
-        return {"remark": remark, "ok": False, "msg": msg, "credits": state.get("credits"),
+        return {"remark": remark, "ok": False, "msg": msg,
                 "expires_at": expires_at}
 
     if state.get("code") in AUTH_FAIL_CODES:
         log("账号[%s] ❌ 令牌失效" % remark)
         return {"remark": remark, "ok": False, "msg": "令牌失效, 请重新登录 Trae 获取新 token",
-                "credits": state.get("credits"), "expires_at": expires_at}
+                "expires_at": expires_at}
 
     if state.get("checked"):
         log("账号[%s] 今日已签到" % remark)
-        return {"remark": remark, "ok": True, "msg": "今日已签到", "credits": state.get("credits"),
-                "expires_at": expires_at}
+        return {"remark": remark, "ok": True, "msg": "今日已签到", "expires_at": expires_at}
 
     if state.get("enable") is False:
         log("账号[%s] ❌ 该账号未开放签到(enable=false)" % remark)
         return {"remark": remark, "ok": False, "msg": "该账号未开放签到(enable=false)",
-                "credits": state.get("credits"), "expires_at": expires_at}
+                "expires_at": expires_at}
 
-    status, code, msg, gained, raw = api_claim(access, acc["device"])
+    status, code, msg, _gained, raw = api_claim(access, acc["device"])
     if code == 0:
-        text = "签到成功" + (" +%s 积分" % gained if gained is not None else "")
-        log("账号[%s] ✅ %s" % (remark, text))
-        # 领取接口返回的是"本次获得"而非总余额, 重新查一次状态拿最新积分
-        after = api_status(access, acc["device"])
-        credits = after.get("credits") if after.get("ok") else state.get("credits")
-        return {"remark": remark, "ok": True, "msg": text, "credits": credits,
-                "gained": gained, "expires_at": expires_at}
+        log("账号[%s] ✅ 签到成功" % remark)
+        return {"remark": remark, "ok": True, "msg": "签到成功", "expires_at": expires_at}
 
     if is_already(code, msg):
         log("账号[%s] 今日已签到(%s)" % (remark, msg or code))
         return {"remark": remark, "ok": True, "msg": "今日已签到(%s)" % (msg or code),
-                "credits": state.get("credits"), "expires_at": expires_at}
+                "expires_at": expires_at}
 
     if is_rate(code, status, msg):
         text = "参与用户太多(%s), 本次未签到成功; 请下个时段再试" % (code or status)
         log("账号[%s] ❌ %s" % (remark, text))
-        return {"remark": remark, "ok": False, "msg": text, "credits": state.get("credits"),
-                "expires_at": expires_at}
+        return {"remark": remark, "ok": False, "msg": text, "expires_at": expires_at}
 
     if code in AUTH_FAIL_CODES:
         text = "令牌失效(code=%s), 请重新登录 Trae 获取新 token" % code
     else:
         text = "签到失败 code=%s %s" % (code, (msg or "")[:80])
     log("账号[%s] ❌ %s" % (remark, text))
-    return {"remark": remark, "ok": False, "msg": text, "credits": state.get("credits"),
-            "expires_at": expires_at}
+    return {"remark": remark, "ok": False, "msg": text, "expires_at": expires_at}
 
 
 def run_status_only(accounts):
@@ -450,10 +439,6 @@ def run(config):
     for r in results:
         mark = "✅" if r.get("ok") is True else "➖" if r.get("ok") is None else "❌"
         lines.append("【%s】%s %s" % (r["remark"], mark, r["msg"]))
-        if r.get("gained") is not None:
-            lines.append("  本次获得: +%s" % r["gained"])
-        if r.get("credits") is not None:
-            lines.append("  当前积分: %s" % r["credits"])
 
     # 令牌到期提醒: 剩余 <= EXPIRY_WARN_DAYS 天或已过期时随推送一起发出
     warns = []
@@ -483,13 +468,11 @@ def run(config):
 
     expires_info = [{"label": r["remark"], "expires_at": r["expires_at"]}
                     for r in results if r.get("expires_at")]
-    balance_info = [{"label": r["remark"], "value": r["credits"]}
-                    for r in results if r.get("credits") is not None]
     return {
         "success": fail_count == 0,
         "message": title,
         "data": {"total": len(results), "ok": ok_count, "fail": fail_count,
-                 "expires_info": expires_info, "balance_info": balance_info},
+                 "expires_info": expires_info},
     }
 
 
