@@ -45,7 +45,7 @@ DEVICE_MIN_LEN = 12
 DEVICE_MAX_LEN = 20
 WXPUSHER_API = "https://wxpusher.zjiecode.com/api/send/message"
 # 令牌剩余天数小于等于该值时, 在推送里提醒更新 Secret
-EXPIRY_WARN_DAYS = 7
+EXPIRY_WARN_DAYS = 3
 
 META = {
     "name": "Trae CN 每日签到",

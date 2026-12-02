@@ -28,7 +28,7 @@ RESOURCE_BODY = {"PageNumber": 1, "PageSize": 100, "ProductCode": "p_tcaca",
                  "Status": [0, 3], "OnlyValidPeriod": True}
 WXPUSHER_API = "https://wxpusher.zjiecode.com/api/send/message"
 # 令牌剩余天数小于等于该值时, 在推送里提醒更新 Secret
-EXPIRY_WARN_DAYS = 7
+EXPIRY_WARN_DAYS = 3
 
 META = {
     "name": "WorkBuddy 每日积分签到",
