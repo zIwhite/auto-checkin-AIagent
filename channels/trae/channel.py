@@ -18,6 +18,8 @@ r"""Trae CN / TRAE SOLO CN 每日签到渠道 (纯标准库, 无第三方依赖)
 import base64
 import datetime
 import json
+import math
+import os
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -41,10 +43,13 @@ CONGESTION_HINTS = ("太多", "拥挤", "繁忙", "忙碌", "稍后", "频繁", 
 ALREADY_HINTS = ("已签", "已领", "明日", "already", "claimed", "checked")
 DEVICE_MIN_LEN = 12
 DEVICE_MAX_LEN = 20
+WXPUSHER_API = "https://wxpusher.zjiecode.com/api/send/message"
+# 令牌剩余天数小于等于该值时, 在推送里提醒更新 Secret
+EXPIRY_WARN_DAYS = 7
 
 META = {
     "name": "Trae CN 每日签到",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "author": "xuwangcheng",
     "description": "Trae CN / TRAE SOLO CN 每日签到领积分。需要真实设备号和 token; 详见渠道 README。",
     "config_schema": [
@@ -54,12 +59,49 @@ META = {
             "help": "每行一个账号。TOKEN 填 refreshToken 或 accessToken; DEVICE_ID 必须是 Trae 客户端注册过的真实设备号; UID 可留空但建议填写。",
         },
         {"key": "dry_run", "label": "仅测试(不实际请求)", "type": "bool", "default": False},
+        {"key": "wxpusher_app_token", "label": "WxPusher AppToken(可选)", "type": "password",
+         "required": False, "help": "配置后签到结果与到期提醒推送到微信"},
+        {"key": "wxpusher_uid", "label": "WxPusher UID(可选)", "type": "password", "required": False},
     ],
 }
 
 
 def log(msg):
     print("[%s] %s" % (datetime.datetime.now().strftime("%H:%M:%S"), msg), flush=True)
+
+
+def wxpusher_send(config, title, content):
+    app_token = str(config.get("wxpusher_app_token") or "").strip()
+    uid = str(config.get("wxpusher_uid") or "").strip()
+    if not app_token or not uid:
+        return
+    try:
+        payload = {"appToken": app_token, "uids": [uid], "topicIds": [],
+                   "summary": title, "content": content.replace("\n", "<br>"),
+                   "contentType": 1, "verifyPay": False}
+        req = Request(WXPUSHER_API, data=json.dumps(payload).encode("utf-8"),
+                      headers={"Content-Type": "application/json;charset=utf-8"}, method="POST")
+        with urlopen(req, timeout=10) as resp:
+            rj = json.loads(resp.read().decode("utf-8", "replace"))
+        log("WxPusher 推送%s" % ("成功" if rj.get("code") == 1000 else "失败: %s" % rj.get("msg")))
+    except Exception as e:  # noqa: BLE001
+        log("WxPusher 推送异常: %s" % e)
+
+
+def expiry_warning(expires_at):
+    """返回 (剩余天数, 提醒文案); 不需要提醒时文案为 None。"""
+    if not expires_at:
+        return None, None
+    try:
+        expire = datetime.datetime.strptime(expires_at, "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None, None
+    days = int(math.ceil((expire - datetime.datetime.now()).total_seconds() / 86400))
+    if days < 0:
+        return days, "令牌已于 %s 过期, 请重新登录 Trae 并更新 TRAE_ACCOUNTS" % expires_at[:10]
+    if days <= EXPIRY_WARN_DAYS:
+        return days, "令牌将在 %d 天后到期(%s), 请提前更新 TRAE_ACCOUNTS" % (days, expires_at[:10])
+    return days, None
 
 
 def is_valid_device_id(value):
@@ -408,7 +450,29 @@ def run(config):
         lines.append("【%s】%s %s" % (r["remark"], mark, r["msg"]))
         if r.get("credits") is not None:
             lines.append("  当前积分: %s" % r["credits"])
-    log("\n" + "\n".join(lines))
+
+    # 令牌到期提醒: 剩余 <= EXPIRY_WARN_DAYS 天或已过期时随推送一起发出
+    warns = []
+    for r in results:
+        _days, tip = expiry_warning(r.get("expires_at"))
+        if tip:
+            warns.append("【%s】%s" % (r["remark"], tip))
+    if warns:
+        lines += [""] + warns
+        title = "⏰ " + title
+
+    if any("令牌失效" in str(r.get("msg") or "") for r in results):
+        lines += ["", "⚠ 令牌已失效, 需要重新登录 Trae 取新 token:",
+                  "   1. 登录 Trae 客户端", "   2. 按 channels/trae/README.md 取 TOKEN#DEVICE_ID#UID",
+                  "   3. 更新 GitHub secret TRAE_ACCOUNTS"]
+
+    content = "\n".join(lines)
+    log("\n" + content)
+    if not dry:
+        if fail_count > 0 and str(os.environ.get("ALERT_SUPPRESS") or "").strip() == "1":
+            log("今日已推送过失败告警, 本次跳过推送")
+        else:
+            wxpusher_send(config, title, content)
 
     expires_info = [{"label": r["remark"], "expires_at": r["expires_at"]}
                     for r in results if r.get("expires_at")]

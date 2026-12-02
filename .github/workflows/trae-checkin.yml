@@ -83,13 +83,31 @@ jobs:
                   slot.strftime("%H:%M"), now.strftime("%H:%M"), "是" if skip == 0 else "否"))
           PY
 
+      - name: restore alert sent marker
+        id: alertcache
+        if: steps.gate.outputs.skip == '0'
+        uses: actions/cache/restore@v4
+        with:
+          path: .alert-sent
+          key: trae-alert-${{ steps.date.outputs.day }}
+
       - name: run trae checkin
         id: checkin
         if: steps.gate.outputs.skip == '0'
         env:
           ACCOUNTS: ${{ secrets.TRAE_ACCOUNTS }}
+          WXPUSHER_APP_TOKEN: ${{ secrets.WXPUSHER_APP_TOKEN }}
+          WXPUSHER_UID: ${{ secrets.WXPUSHER_UID }}
+          # 今日已推过失败告警时, 不再重复推送(避免一天多次刷屏)
+          ALERT_SUPPRESS: ${{ steps.alertcache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
-          jq -n --arg accounts "$ACCOUNTS" '{accounts:$accounts}' \
+          jq -n \
+            --arg accounts "$ACCOUNTS" \
+            --arg app_token "$WXPUSHER_APP_TOKEN" \
+            --arg wx_uid "$WXPUSHER_UID" \
+            '{accounts: $accounts}
+             + (if $app_token != "" then {wxpusher_app_token: $app_token} else {} end)
+             + (if $wx_uid != "" then {wxpusher_uid: $wx_uid} else {} end)' \
           | python3 -X utf8 channels/trae/channel.py | tee /tmp/checkin.log
 
           result="$(grep '^__CHECKIN_RESULT__' /tmp/checkin.log | tail -n 1 | sed 's/^__CHECKIN_RESULT__//')"
@@ -115,6 +133,19 @@ jobs:
         with:
           path: .checkin-done
           key: trae-checkin-${{ steps.date.outputs.day }}
+
+      - name: mark alert sent
+        if: steps.gate.outputs.skip == '0' && steps.checkin.outcome == 'failure' && steps.alertcache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p .alert-sent
+          date > .alert-sent/sent
+
+      - name: save alert sent marker
+        if: steps.gate.outputs.skip == '0' && steps.checkin.outcome == 'failure' && steps.alertcache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .alert-sent
+          key: trae-alert-${{ steps.date.outputs.day }}
 
       - name: keep alive
         if: always() && github.event_name == 'schedule'

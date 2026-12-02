@@ -15,6 +15,7 @@ WorkBuddy 每日积分签到渠道 (纯标准库, 无第三方依赖, 支持多�
 import base64
 import datetime
 import json
+import math
 import os
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
@@ -26,6 +27,8 @@ DEFAULT_API_BASE = "https://copilot.tencent.com"
 RESOURCE_BODY = {"PageNumber": 1, "PageSize": 100, "ProductCode": "p_tcaca",
                  "Status": [0, 3], "OnlyValidPeriod": True}
 WXPUSHER_API = "https://wxpusher.zjiecode.com/api/send/message"
+# 令牌剩余天数小于等于该值时, 在推送里提醒更新 Secret
+EXPIRY_WARN_DAYS = 7
 
 META = {
     "name": "WorkBuddy 每日积分签到",
@@ -306,6 +309,24 @@ def wxpusher_send(config, title, content):
         log("WxPusher 推送异常: %s" % e)
 
 
+def expiry_warning(expires_at):
+    """返回提醒文案; 剩余天数 > EXPIRY_WARN_DAYS 时返回 None。"""
+    if not expires_at:
+        return None
+    try:
+        expire = datetime.datetime.strptime(expires_at, "%Y-%m-%d %H:%M:%S")
+    except (ValueError, TypeError):
+        return None
+    days = int(math.ceil((expire - datetime.datetime.now()).total_seconds() / 86400))
+    if days < 0:
+        return "令牌已于 %s 过期, 请重新登录客户端并用 WB_extract.py 更新 WORKBUDDY_ACCOUNTS" % \
+            expires_at[:10]
+    if days <= EXPIRY_WARN_DAYS:
+        return "令牌将在 %d 天后到期(%s), 请提前用 WB_extract.py 更新 WORKBUDDY_ACCOUNTS" % \
+            (days, expires_at[:10])
+    return None
+
+
 def run(config):
     dry = bool(config.get("dry_run"))
     notes = []
@@ -377,10 +398,20 @@ def run(config):
             "",
             "⚠ 令牌已失效, 签到无法继续, 需人工处理:",
             "1. 重新登录 WorkBuddy 客户端",
-            "2. 打开 %LOCALAPPDATA%\\CodeBuddyExtension\\Data\\Public\\auth\\workbuddy-desktop.info",
-            "3. 复制 accessToken 和 uid, 更新 GitHub secret WORKBUDDY_ACCOUNTS",
-            "   格式: ACCESS_TOKEN#UID#备注",
+            "2. 运行 WB_extract.py 重新提取令牌",
+            "3. 更新 GitHub secret WORKBUDDY_ACCOUNTS",
         ]
+
+    # 到期提醒: 剩余 <= EXPIRY_WARN_DAYS 天时提前通知, 避免再次静默失效
+    warns = []
+    for r in results:
+        tip = expiry_warning(r.get("expires_at"))
+        if tip:
+            warns.append("【%s】%s" % (r["remark"], tip))
+    if warns:
+        lines += [""] + warns
+        if not auth_failed:
+            title = "⏰ " + title
 
     content = "\n".join(lines)
     log("\n" + content)
