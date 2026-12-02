@@ -415,11 +415,14 @@ def run(config):
 
     content = "\n".join(lines)
     log("\n" + content)
-    if not dry:
+    # 只在"签到失败"或"令牌临近到期"时推送, 正常成功不打扰
+    if not dry and (fail_count > 0 or warns):
         if fail_count > 0 and str(os.environ.get("ALERT_SUPPRESS") or "").strip() == "1":
             log("今日已推送过失败告警, 本次跳过推送")
         else:
             wxpusher_send(config, title, content)
+    elif not dry:
+        log("签到正常且令牌有效期充足, 按配置不推送")
 
     # 上报各账号令牌有效期与积分余额, 平台在任务列表对应列展示
     expires_info = [{"label": r["remark"], "expires_at": r["expires_at"]}

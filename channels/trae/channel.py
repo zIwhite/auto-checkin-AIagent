@@ -367,9 +367,11 @@ def run_account(acc, dry):
     if code == 0:
         text = "签到成功" + (" +%s 积分" % gained if gained is not None else "")
         log("账号[%s] ✅ %s" % (remark, text))
-        return {"remark": remark, "ok": True, "msg": text,
-                "credits": gained if gained is not None else state.get("credits"),
-                "expires_at": expires_at}
+        # 领取接口返回的是"本次获得"而非总余额, 重新查一次状态拿最新积分
+        after = api_status(access, acc["device"])
+        credits = after.get("credits") if after.get("ok") else state.get("credits")
+        return {"remark": remark, "ok": True, "msg": text, "credits": credits,
+                "gained": gained, "expires_at": expires_at}
 
     if is_already(code, msg):
         log("账号[%s] 今日已签到(%s)" % (remark, msg or code))
@@ -448,6 +450,8 @@ def run(config):
     for r in results:
         mark = "✅" if r.get("ok") is True else "➖" if r.get("ok") is None else "❌"
         lines.append("【%s】%s %s" % (r["remark"], mark, r["msg"]))
+        if r.get("gained") is not None:
+            lines.append("  本次获得: +%s" % r["gained"])
         if r.get("credits") is not None:
             lines.append("  当前积分: %s" % r["credits"])
 
@@ -468,11 +472,14 @@ def run(config):
 
     content = "\n".join(lines)
     log("\n" + content)
-    if not dry:
+    # 只在"签到失败"或"令牌临近到期"时推送, 正常成功不打扰
+    if not dry and (fail_count > 0 or warns):
         if fail_count > 0 and str(os.environ.get("ALERT_SUPPRESS") or "").strip() == "1":
             log("今日已推送过失败告警, 本次跳过推送")
         else:
             wxpusher_send(config, title, content)
+    elif not dry:
+        log("签到正常且令牌有效期充足, 按配置不推送")
 
     expires_info = [{"label": r["remark"], "expires_at": r["expires_at"]}
                     for r in results if r.get("expires_at")]
