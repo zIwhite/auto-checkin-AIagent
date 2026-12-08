@@ -415,12 +415,14 @@ def run(config):
 
     content = "\n".join(lines)
     log("\n" + content)
-    # 只在"签到失败"或"令牌临近到期"时推送, 正常成功不打扰
+    # 只在"签到失败"或"令牌临近到期"时推送, 正常成功不打扰; 且每天最多一条
+    pushed = False
     if not dry and (fail_count > 0 or warns):
-        if fail_count > 0 and str(os.environ.get("ALERT_SUPPRESS") or "").strip() == "1":
-            log("今日已推送过失败告警, 本次跳过推送")
+        if str(os.environ.get("ALERT_SUPPRESS") or "").strip() == "1":
+            log("今日已推送过通知, 本次跳过推送")
         else:
             wxpusher_send(config, title, content)
+            pushed = True
     elif not dry:
         log("签到正常且令牌有效期充足, 按配置不推送")
 
@@ -434,7 +436,8 @@ def run(config):
         "success": fail_count == 0,
         "message": title,
         "data": {"total": len(results), "ok": ok_count, "fail": fail_count,
-                 "expires_info": expires_info, "balance_info": balance_info},
+                 "expires_info": expires_info, "balance_info": balance_info,
+                 "pushed": pushed},
     }
 
 

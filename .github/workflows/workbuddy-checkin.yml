@@ -116,6 +116,7 @@ jobs:
             exit 1
           fi
           echo "$result" | jq .
+          echo "pushed=$(echo "$result" | jq -r '.data.pushed // false')" >> "$GITHUB_OUTPUT"
           if ! echo "$result" | jq -e '.success == true' >/dev/null; then
             echo "::error::签到失败: $(echo "$result" | jq -r '.message')"
             exit 1
@@ -135,13 +136,13 @@ jobs:
           key: wb-checkin-${{ steps.date.outputs.day }}
 
       - name: mark alert sent
-        if: steps.gate.outputs.skip == '0' && steps.checkin.outcome == 'failure' && steps.alertcache.outputs.cache-hit != 'true'
+        if: steps.gate.outputs.skip == '0' && steps.checkin.outputs.pushed == 'true'
         run: |
           mkdir -p .alert-sent
           date > .alert-sent/sent
 
       - name: save alert sent marker
-        if: steps.gate.outputs.skip == '0' && steps.checkin.outcome == 'failure' && steps.alertcache.outputs.cache-hit != 'true'
+        if: steps.gate.outputs.skip == '0' && steps.checkin.outputs.pushed == 'true'
         uses: actions/cache/save@v4
         with:
           path: .alert-sent
