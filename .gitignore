@@ -32,3 +32,5 @@ Thumbs.db
 .uploads/
 WB_extract.py
 WB_get_Token.py
+WB_probe.py
+TR_login.py
