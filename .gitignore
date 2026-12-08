@@ -30,7 +30,5 @@ Thumbs.db
 
 # 上传目录与临时提取脚本(含用户凭据, 严禁提交)
 .uploads/
-WB_extract.py
 WB_get_Token.py
 WB_probe.py
-TR_login.py
