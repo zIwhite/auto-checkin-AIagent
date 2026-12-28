@@ -15,6 +15,7 @@ WorkBuddy 5.x 起把 accessToken 存成 AES-256-GCM 信封({"$wbEncrypted":1,"en
 import base64
 import datetime
 import glob
+import hashlib
 import json
 import os
 import subprocess
@@ -131,14 +132,34 @@ def find_app_exe(home):
     return None
 
 
-def jwt_expire(token):
+def jwt_payload(token):
     try:
         payload = token.split(".")[1]
         payload += "=" * (-len(payload) % 4)
-        exp = json.loads(base64.urlsafe_b64decode(payload)).get("exp")
-        return datetime.datetime.fromtimestamp(exp) if exp else None
+        obj = json.loads(base64.urlsafe_b64decode(payload))
+        return obj if isinstance(obj, dict) else {}
     except Exception:
+        return {}
+
+
+def jwt_expire(token):
+    exp = jwt_payload(token).get("exp")
+    try:
+        return datetime.datetime.fromtimestamp(exp) if exp else None
+    except (TypeError, ValueError, OSError):
         return None
+
+
+def jwt_identity(token):
+    """从 JWT 里取账号标识(不含敏感长串), 用于判断两个 token 是不是同一个号。"""
+    payload = jwt_payload(token)
+    for key in ("sub", "uid", "userId", "user_id", "userName", "username", "email", "phone"):
+        value = payload.get(key)
+        if isinstance(value, str) and value:
+            if key in ("email", "phone") and len(value) > 6:
+                value = value[:3] + "***" + value[-4:]
+            return "%s=%s" % (key, value)
+    return None
 
 
 def copy_to_clipboard(text):
@@ -216,6 +237,31 @@ def main():
         days = (expire - datetime.datetime.now()).days
         print("令牌过期: %s (%s)" % (expire.strftime("%Y-%m-%d %H:%M"),
                                     "剩余 %d 天" % days if days >= 0 else "已过期 %d 天" % -days))
+
+    # 指纹 + 文件时间: 换账号后重复运行时, 用来判断客户端有没有真正写盘
+    token = line.split("#")[0]
+    fingerprint = hashlib.sha256(token.encode("utf-8")).hexdigest()[:8]
+    mtime = datetime.datetime.fromtimestamp(os.path.getmtime(path))
+    print("令牌指纹: %s (换账号后如果指纹没变, 说明客户端还没写新登录态)" % fingerprint)
+    ident = jwt_identity(token)
+    if ident:
+        print("令牌内账号标识: %s" % ident)
+    print("文件更新时间: %s" % mtime.strftime("%Y-%m-%d %H:%M:%S"))
+    last_refresh = auth.get("lastRefreshTime")
+    if isinstance(last_refresh, (int, float)):
+        if last_refresh > 10 ** 12:
+            last_refresh //= 1000
+        print("上次刷新时间: %s" % datetime.datetime.fromtimestamp(last_refresh)
+              .strftime("%Y-%m-%d %H:%M:%S"))
+    uids = [str(a.get("uid")) for a in accounts if a.get("uid")]
+    if uids:
+        print("文件内账号 uid: %s" % ", ".join(uids))
+    for item in accounts:
+        keys = ",".join(sorted(item.keys()))
+        print("  - uid=%s%s 字段: %s" % (item.get("uid"), " (当前登录)" if item.get("lastLogin") else "",
+                                       keys))
+    print("当前 uid: %s" % uid)
+
     print("\n复制下面这一整行, 填入 GitHub Secret WORKBUDDY_ACCOUNTS:")
     print(line)
     if copy_to_clipboard(line):
