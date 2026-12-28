@@ -136,13 +136,15 @@ jobs:
           key: trae-checkin-${{ steps.date.outputs.day }}
 
       - name: mark alert sent
-        if: steps.gate.outputs.skip == '0' && steps.checkin.outputs.pushed == 'true'
+        # 必须用 always(): 签到失败时上一步是红的, 默认条件会跳过本步,
+        # 导致「今日已推送」标记没写入, 后续时间点重试时又推一条
+        if: always() && steps.gate.outputs.skip == '0' && steps.checkin.outputs.pushed == 'true'
         run: |
           mkdir -p .alert-sent
           date > .alert-sent/sent
 
       - name: save alert sent marker
-        if: steps.gate.outputs.skip == '0' && steps.checkin.outputs.pushed == 'true'
+        if: always() && steps.gate.outputs.skip == '0' && steps.checkin.outputs.pushed == 'true'
         uses: actions/cache/save@v4
         with:
           path: .alert-sent
