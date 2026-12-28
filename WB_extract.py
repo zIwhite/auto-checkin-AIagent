@@ -96,7 +96,7 @@ out('PROFILE=' + [soft(prof.nickname), soft(prof.phoneNumber), prof.uin || '', p
 try {
   const plain = typeof token === 'string' ? token : decrypt(token);
   if (!account.uid) throw new Error('登录态里没有 uid');
-  out('RESULT=' + plain + '#' + account.uid + '#主号');
+  out('RESULT=' + plain + '#' + account.uid);
 } catch (e) {
   out('ERROR=' + e.message);
   process.exit(1);
@@ -385,9 +385,20 @@ def copy_to_clipboard(text):
     return False
 
 
+def account_label():
+    """账号备注, 用于通知/任务列表里区分多个账号: --label 小号 或环境变量 WORKBUDDY_LABEL。"""
+    for index, arg in enumerate(sys.argv):
+        if arg == "--label" and index + 1 < len(sys.argv):
+            return sys.argv[index + 1].strip() or "主号"
+        if arg.startswith("--label="):
+            return arg.split("=", 1)[1].strip() or "主号"
+    return (os.environ.get("WORKBUDDY_LABEL") or "").strip() or "主号"
+
+
 def main():
     if "--scan" in sys.argv:
         return do_scan()
+    label = account_label()
     path, found = pick_auth_file()
     if not path or not os.path.isfile(path):
         print("未找到 workbuddy-desktop.info, 请确认本机登录过 WorkBuddy 客户端")
@@ -418,7 +429,7 @@ def main():
     line = None
     profile = None
     if isinstance(token, str) and token and uid:
-        line = "%s#%s#主号" % (token, uid)
+        line = "%s#%s#%s" % (token, uid, label)
     elif isinstance(token, dict):
         home = os.environ.get("WORKBUDDY_HOME", DEFAULT_HOME)
         print("accessToken 是加密信封, 正在定位客户端主程序...")
@@ -436,7 +447,10 @@ def main():
         proc = run(exe, DECRYPT_JS, env)
         for out in (proc.stdout or "").splitlines():
             if out.startswith("RESULT="):
-                line = out[len("RESULT="):]
+                body = out[len("RESULT="):]
+                parts = body.split("#")
+                if len(parts) >= 2:
+                    line = "%s#%s#%s" % (parts[0], parts[1], label)
             elif out.startswith("ERROR="):
                 print("解密失败:", out[len("ERROR="):])
             elif out.startswith("ENVELOPES="):
@@ -509,6 +523,7 @@ def main():
     print(line)
     if copy_to_clipboard(line):
         print("\n(已复制到剪贴板)")
+    print("(当前备注「%s」; 要给另一个账号换备注: python WB_extract.py --label 小号)" % label)
     return 0
 
 
