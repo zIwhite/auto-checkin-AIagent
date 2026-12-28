@@ -65,6 +65,20 @@ function decrypt(value) {
   return Buffer.concat([d.update(Buffer.from(env.ciphertext, 'base64')), d.final()]).toString('utf8');
 }
 
+function walk(obj, prefix, acc) {
+  if (!obj || typeof obj !== 'object') return;
+  if (Array.isArray(obj)) { obj.forEach((v, i) => walk(v, prefix + '[' + i + ']', acc)); return; }
+  for (const k of Object.keys(obj)) {
+    const v = obj[k];
+    const p = prefix ? prefix + '.' + k : k;
+    if (v && typeof v === 'object' && v.$wbEncrypted) { acc.push(p); continue; }
+    walk(v, p, acc);
+  }
+}
+const envs = [];
+walk(data, '', envs);
+out('ENVELOPES=' + envs.join(','));
+
 try {
   const plain = typeof token === 'string' ? token : decrypt(token);
   if (!account.uid) throw new Error('登录态里没有 uid');
@@ -76,15 +90,99 @@ try {
 """
 
 
-def auth_file():
-    if os.environ.get("WORKBUDDY_AUTH_FILE"):
-        return os.environ["WORKBUDDY_AUTH_FILE"]
+def auth_candidates():
+    """列出所有可能存在的登录文件: 优先标准路径, 再扫描 AppData 下带 buddy 的目录。"""
+    paths = [os.environ["WORKBUDDY_AUTH_FILE"]] if os.environ.get("WORKBUDDY_AUTH_FILE") else []
     for base in (os.environ.get("LOCALAPPDATA"), os.environ.get("APPDATA")):
         if base:
-            path = os.path.join(base, AUTH_REL)
-            if os.path.isfile(path):
-                return path
-    return None
+            paths.append(os.path.join(base, AUTH_REL))
+    for base in (os.environ.get("LOCALAPPDATA"), os.environ.get("APPDATA")):
+        if not base or not os.path.isdir(base):
+            continue
+        try:
+            names = os.listdir(base)
+        except OSError:
+            continue
+        for name in names:
+            if "buddy" not in name.lower():
+                continue
+            for rel in (("Data", "Public", "auth"), ("Data", "auth"), ("auth",)):
+                folder = os.path.join(base, name, *rel)
+                if not os.path.isdir(folder):
+                    continue
+                try:
+                    files = os.listdir(folder)
+                except OSError:
+                    continue
+                for item in files:
+                    if item.lower().endswith((".info", ".json")):
+                        paths.append(os.path.join(folder, item))
+    seen, out = set(), []
+    for path in paths:
+        key = os.path.normcase(os.path.abspath(path))
+        if key not in seen:
+            seen.add(key)
+            out.append(path)
+    return out
+
+
+def pick_auth_file():
+    """返回 (选中的文件, 所有存在的同名文件列表)。多个候选时选最近被写入的那个。"""
+    found = []
+    for path in auth_candidates():
+        if os.path.isfile(path):
+            try:
+                found.append((path, os.path.getmtime(path), os.path.getsize(path)))
+            except OSError:
+                pass
+    if not found:
+        return None, []
+    if os.environ.get("WORKBUDDY_AUTH_FILE"):
+        return os.environ["WORKBUDDY_AUTH_FILE"], found
+    # 只把标准文件名当作主候选(排除 .bak / 其它临时文件), 取最新写入的
+    main = [item for item in found if os.path.basename(item[0]).lower() == "workbuddy-desktop.info"]
+    pool = main or found
+    return max(pool, key=lambda item: item[1])[0], found
+
+
+def sha8(text):
+    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:8]
+
+
+SNAPSHOT = os.path.join(tempfile.gettempdir(), "wb_extract_snapshot.json")
+
+
+def compare_snapshot(current):
+    """与上次运行对比, 直接给出「客户端有没有写盘 / 令牌有没有变」的结论。"""
+    prev = None
+    if os.path.isfile(SNAPSHOT):
+        try:
+            with open(SNAPSHOT, "r", encoding="utf-8") as f:
+                prev = json.load(f)
+        except Exception:
+            prev = None
+    if prev:
+        print("\n=== 与上次运行对比 ===")
+        if prev.get("file") and prev.get("file") != current.get("file"):
+            print("登录文件: 换了路径 %s -> %s" % (prev.get("file"), current.get("file")))
+        for label, key in (("登录文件内容", "file_sha"), ("accessToken 信封", "envelope_sha"),
+                           ("解密出的令牌", "token_sha"), ("当前 uid", "uid")):
+            before, after = prev.get(key), current.get(key)
+            if before == after:
+                print("%s: 未变化 (%s)" % (label, after))
+            else:
+                print("%s: 已变化 (%s -> %s)" % (label, before, after))
+        if prev.get("file_sha") == current.get("file_sha"):
+            print("结论: ⚠ 登录文件自上次运行以来一字未改 → 客户端没有写盘, 读到的还是旧账号")
+        elif prev.get("token_sha") == current.get("token_sha"):
+            print("结论: ⚠ 文件变了但令牌没变 → 两个账号对应同一个令牌(很可能是同一个号)")
+        else:
+            print("结论: ✅ 令牌已变化 → 这次读到的是新登录的账号")
+    try:
+        with open(SNAPSHOT, "w", encoding="utf-8") as f:
+            json.dump(current, f, ensure_ascii=False)
+    except OSError:
+        pass
 
 
 def run(exe, js, env):
@@ -184,14 +282,25 @@ def copy_to_clipboard(text):
 
 
 def main():
-    path = auth_file()
+    path, found = pick_auth_file()
     if not path or not os.path.isfile(path):
         print("未找到 workbuddy-desktop.info, 请确认本机登录过 WorkBuddy 客户端")
+        print("已检查以下路径:")
+        for item in auth_candidates():
+            print("  -", item)
         return 1
     print("登录文件:", path)
+    if len(found) > 1:
+        print("发现多个候选登录文件(已选用最近写入的那个):")
+        for item, mtime, size in sorted(found, key=lambda x: -x[1]):
+            print("  - %s (%s, %d 字节)%s" % (
+                item, datetime.datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M:%S"),
+                size, "  <= 当前使用" if item == path else ""))
 
-    with open(path, "r", encoding="utf-8-sig") as f:
-        data = json.load(f)
+    with open(path, "rb") as fb:
+        raw = fb.read()
+    file_sha = hashlib.sha256(raw).hexdigest()[:8]
+    data = json.loads(raw.decode("utf-8-sig"))
     auth = data.get("auth") or {}
     token = auth.get("accessToken")
     accounts = data.get("accounts") or []
@@ -223,6 +332,8 @@ def main():
                 line = out[len("RESULT="):]
             elif out.startswith("ERROR="):
                 print("解密失败:", out[len("ERROR="):])
+            elif out.startswith("ENVELOPES="):
+                print("文件内加密字段:", out[len("ENVELOPES="):] or "(无)")
         if not line:
             for err in (proc.stderr or "").splitlines()[:3]:
                 if err.strip():
@@ -246,6 +357,12 @@ def main():
     ident = jwt_identity(token)
     if ident:
         print("令牌内账号标识: %s" % ident)
+    print("登录文件指纹: %s (整个文件的内容哈希)" % file_sha)
+    env_value = auth.get("accessToken")
+    if isinstance(env_value, dict):
+        print("accessToken 信封指纹: %s (密钥+密文, 客户端写盘就会变)" % sha8(
+            str(env_value.get("envelope", ""))))
+    print("auth 字段: %s" % ", ".join(sorted(auth.keys())))
     print("文件更新时间: %s" % mtime.strftime("%Y-%m-%d %H:%M:%S"))
     last_refresh = auth.get("lastRefreshTime")
     if isinstance(last_refresh, (int, float)):
@@ -261,6 +378,16 @@ def main():
         print("  - uid=%s%s 字段: %s" % (item.get("uid"), " (当前登录)" if item.get("lastLogin") else "",
                                        keys))
     print("当前 uid: %s" % uid)
+
+    compare_snapshot({
+        "file": os.path.normcase(os.path.abspath(path)),
+        "file_sha": file_sha,
+        "envelope_sha": (sha8(str(env_value.get("envelope", ""))) if isinstance(env_value, dict)
+                         else sha8(str(env_value or ""))),
+        "token_sha": fingerprint,
+        "uid": str(uid),
+        "at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    })
 
     print("\n复制下面这一整行, 填入 GitHub Secret WORKBUDDY_ACCOUNTS:")
     print(line)
