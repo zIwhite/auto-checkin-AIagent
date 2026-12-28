@@ -25,6 +25,8 @@ import time
 
 DEFAULT_HOME = r"D:\WB\WorkBuddy"
 AUTH_REL = os.path.join("CodeBuddyExtension", "Data", "Public", "auth", "workbuddy-desktop.info")
+# 5.13 起的新位置: %USERPROFILE%\.workbuddy\auth\workbuddy-desktop.info
+NEW_AUTH_REL = os.path.join(".workbuddy", "auth", "workbuddy-desktop.info")
 
 SMOKE_JS = "console.log('NODE_OK')"
 
@@ -103,12 +105,19 @@ try {
 
 
 def auth_candidates():
-    """列出所有可能存在的登录文件: 优先标准路径, 再扫描 AppData 下带 buddy 的目录。"""
+    r"""列出所有可能存在的登录文件, 顺序即优先级。
+
+    5.13+ 把登录态迁到了用户目录 ~/.workbuddy/auth/, 旧的 AppData\Local\CodeBuddyExtension
+    会保留但不再更新, 所以新路径必须排在前面。
+    """
     paths = [os.environ["WORKBUDDY_AUTH_FILE"]] if os.environ.get("WORKBUDDY_AUTH_FILE") else []
+    home_dir = os.path.expanduser("~")
+    paths.append(os.path.join(home_dir, NEW_AUTH_REL))
     for base in (os.environ.get("LOCALAPPDATA"), os.environ.get("APPDATA")):
         if base:
             paths.append(os.path.join(base, AUTH_REL))
-    for base in (os.environ.get("LOCALAPPDATA"), os.environ.get("APPDATA")):
+    # 兜底: 用户目录与 AppData 下任何带 buddy 的 auth 目录
+    for base in (home_dir, os.environ.get("LOCALAPPDATA"), os.environ.get("APPDATA")):
         if not base or not os.path.isdir(base):
             continue
         try:
@@ -118,7 +127,7 @@ def auth_candidates():
         for name in names:
             if "buddy" not in name.lower():
                 continue
-            for rel in (("Data", "Public", "auth"), ("Data", "auth"), ("auth",)):
+            for rel in (("auth",), ("Data", "Public", "auth"), ("Data", "auth")):
                 folder = os.path.join(base, name, *rel)
                 if not os.path.isdir(folder):
                     continue
@@ -127,7 +136,7 @@ def auth_candidates():
                 except OSError:
                     continue
                 for item in files:
-                    if item.lower().endswith((".info", ".json")):
+                    if item.lower().endswith((".info", ".json")) and ".observation" not in item.lower():
                         paths.append(os.path.join(folder, item))
     seen, out = set(), []
     for path in paths:
@@ -139,7 +148,9 @@ def auth_candidates():
 
 
 def pick_auth_file():
-    """返回 (选中的文件, 所有存在的同名文件列表)。多个候选时选最近被写入的那个。"""
+    """返回 (选中的文件, 所有存在的候选文件列表)。按优先级取第一个存在的:
+    新路径 ~/.workbuddy/auth/ -> 旧路径 AppData\\...\\CodeBuddyExtension -> 兜底扫描结果。
+    """
     found = []
     for path in auth_candidates():
         if os.path.isfile(path):
@@ -151,10 +162,7 @@ def pick_auth_file():
         return None, []
     if os.environ.get("WORKBUDDY_AUTH_FILE"):
         return os.environ["WORKBUDDY_AUTH_FILE"], found
-    # 只把标准文件名当作主候选(排除 .bak / 其它临时文件), 取最新写入的
-    main = [item for item in found if os.path.basename(item[0]).lower() == "workbuddy-desktop.info"]
-    pool = main or found
-    return max(pool, key=lambda item: item[1])[0], found
+    return found[0][0], found
 
 
 def sha8(text):
@@ -213,6 +221,9 @@ def scan_roots():
     home = os.environ.get("WORKBUDDY_HOME", DEFAULT_HOME)
     if os.path.isdir(home):
         roots.append(home)
+    dot = os.path.join(os.path.expanduser("~"), ".workbuddy")
+    if os.path.isdir(dot):
+        roots.append(dot)
     return [r for r in roots if os.path.isdir(r)]
 
 
@@ -386,7 +397,7 @@ def main():
         return 1
     print("登录文件:", path)
     if len(found) > 1:
-        print("发现多个候选登录文件(已选用最近写入的那个):")
+        print("发现多个候选登录文件(按优先级选用第一个存在的; 旧路径可能已停止更新):")
         for item, mtime, size in sorted(found, key=lambda x: -x[1]):
             print("  - %s (%s, %d 字节)%s" % (
                 item, datetime.datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M:%S"),
