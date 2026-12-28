@@ -21,6 +21,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 
 DEFAULT_HOME = r"D:\WB\WorkBuddy"
 AUTH_REL = os.path.join("CodeBuddyExtension", "Data", "Public", "auth", "workbuddy-desktop.info")
@@ -78,6 +79,17 @@ function walk(obj, prefix, acc) {
 const envs = [];
 walk(data, '', envs);
 out('ENVELOPES=' + envs.join(','));
+
+function soft(value) {
+  if (typeof value === 'string') return value;
+  if (value && typeof value === 'object' && value.$wbEncrypted) {
+    try { return decrypt(value); } catch (e) { return ''; }
+  }
+  return '';
+}
+const prof = data.account || (accounts[0] || {});
+out('PROFILE=' + [soft(prof.nickname), soft(prof.phoneNumber), prof.uin || '', prof.oneidAccountId || '']
+  .map((x) => String(x === null || x === undefined ? '' : x)).join('\u0001'));
 
 try {
   const plain = typeof token === 'string' ? token : decrypt(token);
@@ -185,6 +197,87 @@ def compare_snapshot(current):
         pass
 
 
+SCAN_STATE = os.path.join(tempfile.gettempdir(), "wb_scan_state.json")
+SCAN_EXT = (".info", ".json", ".db", ".ldb", ".sqlite", ".sqlite3", ".dat", ".bin", ".log")
+SCAN_SKIP = {"node_modules", "cache", "cacheddata", "gpucache", "blob_storage", "logs",
+             "crashpad", "temp", "tmp", "packages", "installer"}
+
+
+def scan_roots():
+    roots = []
+    if os.environ.get("WORKBUDDY_SCAN_ROOTS"):
+        roots.extend([p.strip() for p in os.environ["WORKBUDDY_SCAN_ROOTS"].split(";") if p.strip()])
+    for base in (os.environ.get("LOCALAPPDATA"), os.environ.get("APPDATA")):
+        if base:
+            roots.append(base)
+    home = os.environ.get("WORKBUDDY_HOME", DEFAULT_HOME)
+    if os.path.isdir(home):
+        roots.append(home)
+    return [r for r in roots if os.path.isdir(r)]
+
+
+def scan_files(days=3):
+    """扫描候选目录里近 N 天写过的数据文件, 返回 {路径: [mtime, 字节数]}。"""
+    cutoff = time.time() - days * 86400
+    state, started = {}, time.time()
+    for root in scan_roots():
+        for dirpath, dirnames, filenames in os.walk(root):
+            if time.time() - started > 40:
+                print("(扫描超时, 已提前结束; 可用 WORKBUDDY_SCAN_ROOTS 指定更小的目录)")
+                return state
+            depth = dirpath[len(root):].count(os.sep)
+            dirnames[:] = [d for d in dirnames if d.lower() not in SCAN_SKIP and depth < 6]
+            for name in filenames:
+                if not name.lower().endswith(SCAN_EXT):
+                    continue
+                full = os.path.join(dirpath, name)
+                try:
+                    st = os.stat(full)
+                except OSError:
+                    continue
+                if st.st_mtime >= cutoff:
+                    state[full] = [int(st.st_mtime), st.st_size]
+    return state
+
+
+def do_scan():
+    """记录/对比客户端数据目录的文件变化, 用来证明切换账号时到底写了哪些文件。"""
+    current = scan_files()
+    prev = {}
+    if os.path.isfile(SCAN_STATE):
+        try:
+            with open(SCAN_STATE, "r", encoding="utf-8") as f:
+                prev = json.load(f)
+        except Exception:
+            prev = {}
+    print("扫描目录: %s" % ", ".join(scan_roots()))
+    print("近 3 天改动过的数据文件: %d 个" % len(current))
+    if prev:
+        changed = [p for p in current if prev.get(p, [None])[0] != current[p][0]]
+        added = [p for p in changed if p not in prev]
+        deleted = [p for p in prev if p not in current]
+        print("\n=== 自上次扫描以来的变化 ===")
+        for path in sorted(changed, key=lambda p: -current[p][0])[:25]:
+            tag = "新增" if path in added else "改写"
+            print("  %s %s (%s)" % (tag, path, datetime.datetime.fromtimestamp(
+                current[path][0]).strftime("%Y-%m-%d %H:%M:%S")))
+        for path in deleted[:10]:
+            print("  删除 %s" % path)
+        if not changed and not deleted:
+            print("  (没有任何文件变化 → 这次切号客户端什么都没落盘)")
+        if not any(os.path.basename(p).lower() == "workbuddy-desktop.info" for p in changed):
+            print("\n结论: ⚠ workbuddy-desktop.info 不在变化列表里 → 是否有另一个账号目录/另一份客户端?")
+    else:
+        print("\n已记录基线。现在去客户端里切换到另一个账号, 然后重新运行:")
+        print("  python WB_extract.py --scan")
+    try:
+        with open(SCAN_STATE, "w", encoding="utf-8") as f:
+            json.dump(current, f, ensure_ascii=False)
+    except OSError:
+        pass
+    return 0
+
+
 def run(exe, js, env):
     handle, path = tempfile.mkstemp(prefix="wb_", suffix=".js")
     with os.fdopen(handle, "w", encoding="utf-8") as f:
@@ -282,6 +375,8 @@ def copy_to_clipboard(text):
 
 
 def main():
+    if "--scan" in sys.argv:
+        return do_scan()
     path, found = pick_auth_file()
     if not path or not os.path.isfile(path):
         print("未找到 workbuddy-desktop.info, 请确认本机登录过 WorkBuddy 客户端")
@@ -310,6 +405,7 @@ def main():
     uid = account.get("uid")
 
     line = None
+    profile = None
     if isinstance(token, str) and token and uid:
         line = "%s#%s#主号" % (token, uid)
     elif isinstance(token, dict):
@@ -334,6 +430,8 @@ def main():
                 print("解密失败:", out[len("ERROR="):])
             elif out.startswith("ENVELOPES="):
                 print("文件内加密字段:", out[len("ENVELOPES="):] or "(无)")
+            elif out.startswith("PROFILE="):
+                profile = out[len("PROFILE="):].split("\x01")
         if not line:
             for err in (proc.stderr or "").splitlines()[:3]:
                 if err.strip():
@@ -378,6 +476,13 @@ def main():
         print("  - uid=%s%s 字段: %s" % (item.get("uid"), " (当前登录)" if item.get("lastLogin") else "",
                                        keys))
     print("当前 uid: %s" % uid)
+    if profile:
+        nick = profile[0] if profile else ""
+        phone = profile[1] if len(profile) > 1 else ""
+        if len(phone) >= 7:
+            phone = phone[:3] + "****" + phone[-4:]
+        print("登录账号: 昵称=%s 手机=%s uin=%s" % (nick or "?", phone or "?",
+                                                (profile[2] if len(profile) > 2 else "") or "?"))
 
     compare_snapshot({
         "file": os.path.normcase(os.path.abspath(path)),
