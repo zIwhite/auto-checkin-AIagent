@@ -169,6 +169,24 @@ def sha8(text):
     return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:8]
 
 
+def fmt_ts(value):
+    """把 epoch 秒/毫秒或 ISO 字符串统一格式化为本地时间文本, 认不出就返回 None。"""
+    if isinstance(value, (int, float)) and value > 0:
+        if value > 10 ** 12:
+            value /= 1000.0
+        try:
+            return datetime.datetime.fromtimestamp(value).strftime("%Y-%m-%d %H:%M:%S")
+        except (OSError, ValueError, OverflowError):
+            return None
+    if isinstance(value, str) and value.strip():
+        try:
+            return datetime.datetime.fromisoformat(value.strip().replace("Z", "")).strftime(
+                "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            return None
+    return None
+
+
 SNAPSHOT = os.path.join(tempfile.gettempdir(), "wb_extract_snapshot.json")
 
 
@@ -486,6 +504,13 @@ def main():
         print("accessToken 信封指纹: %s (密钥+密文, 客户端写盘就会变)" % sha8(
             str(env_value.get("envelope", ""))))
     print("auth 字段: %s" % ", ".join(sorted(auth.keys())))
+    for label_key, lifetime_key in (("expiresAt", "expiresIn"), ("refreshExpiresAt", "refreshExpiresIn")):
+        moment = fmt_ts(auth.get(label_key))
+        span = auth.get(lifetime_key)
+        if moment or isinstance(span, (int, float)):
+            print("%s: %s (有效期 %s)" % (
+                label_key, moment or "?", "%d 天" % round(span / 86400.0, 1)
+                if isinstance(span, (int, float)) and span else "?"))
     print("文件更新时间: %s" % mtime.strftime("%Y-%m-%d %H:%M:%S"))
     last_refresh = auth.get("lastRefreshTime")
     if isinstance(last_refresh, (int, float)):

@@ -8,7 +8,7 @@ WorkBuddy 每日积分签到渠道 (纯标准库, 无第三方依赖, 支持多�
   2. 本机 WorkBuddy 客户端登录文件 workbuddy-desktop.info (自动探测)
 
 说明:
-  - accessToken 是 JWT, 约 60 天有效; 过期后对应账号报 401, 重新登录客户端取新值
+  - accessToken 是 JWT, 有效期 28 天; 过期后对应账号报 401, 重新登录客户端取新值
   - 签到接口幂等, 重复执行不会重复发积分
   - 详细说明见 docs/WorkBuddy自动签到配置说明.md
 """

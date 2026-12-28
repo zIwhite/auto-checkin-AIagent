@@ -17,34 +17,33 @@
 
 1. 什么都不用填, 「账号列表」留空即可。
 2. 创建任务后先手动运行一次, 看日志确认加载了账号(日志会显示"从本机登录文件加载账号")。
-3. 令牌过期(约 60 天)时, 只需重新打开 WorkBuddy 客户端登录一次, 脚本下次运行自动用新令牌, **无需改任何配置**。
+3. 令牌过期(accessToken 有效期 **28 天**)时, 只需重新打开 WorkBuddy 客户端登录一次, 脚本下次运行自动用新令牌, **无需改任何配置**。客户端会用 refreshToken(有效期 90 天)自动续期, 所以只要客户端常开, accessToken 基本不会失效。
 
 ## 方式二: 手动填写「账号列表」(适合部署在别的机器/多账号)
 
-### 第 1 步: 在你登录过 WorkBuddy 的电脑上打开认证文件
+### 第 1 步: 在你登录过 WorkBuddy 的电脑上取令牌
 
-按 `Win + R` 输入下面路径回车(直接粘到文件管理器地址栏也行):
+**5.6.2 起客户端把令牌加密存储, 用记事本打开只能看到密文, 请直接用仓库根目录的 `WB_extract.py`**:
+
+```bat
+python WB_extract.py              :: 大号, 输出 ACCESS_TOKEN#UID#主号
+python WB_extract.py --label 小号  :: 切到小号后再跑, 备注写成「小号」
+```
+
+脚本会自动定位登录文件并解密, 同时打印令牌到期时间。登录文件位置:
 
 ```
-%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\
+新版(5.13+)  %USERPROFILE%\.workbuddy\auth\workbuddy-desktop.info
+旧版         %LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\workbuddy-desktop.info
 ```
 
-找到文件 `workbuddy-desktop.info`, 用记事本或 VS Code 打开。
-(注意: 目录里可能还有带时间戳的备份文件, 别拿错, 认准不带时间戳的这个)
+脚本按新路径优先、旧路径兜底自动选择; 也可用环境变量 `WORKBUDDY_AUTH_FILE` 指定文件。切号后两次结果一样时, 用 `python WB_extract.py --scan` 看客户端到底写了哪些文件。
 
-macOS: `~/Library/Application Support/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info`
-Linux: `~/.config/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info`
+### 第 2 步: 复制 UID
 
-### 第 2 步: 复制 ACCESS_TOKEN
+不需要单独找 —— 脚本输出的整行里第二段就是当前登录账号的 uid(形如 `696a35cb-394b-41c9-8de1-3f60338a82db`)。
 
-在文件里搜索 `"accessToken"`, 复制冒号后面那串 `eyJ` 开头的长文本(约 1293 个字符, 引号不要带上)。
-
-### 第 3 步: 复制 UID
-
-在文件里搜索 `"uid"`, 复制那个 36 位的 UUID(形如 `f2b233c8-3263-xxxx-xxxx-xxxx-xxxxc654`)。
-多账号时取 `"lastLogin": true` 那一条的 uid。
-
-### 第 4 步: 按格式填入
+### 第 3 步: 按格式填入
 
 每行一个账号, 三段用 `#` 分隔, 备注可省略:
 
@@ -63,8 +62,8 @@ ACCESS_TOKEN#UID#小号A
 
 ## 常见问题
 
-- **日志报"登录文件令牌已被客户端加密"**: 新版客户端会把令牌加密存储(此时无法自动读取)。解决办法: 在任务配置「账号列表」中手动填写 `ACCESS_TOKEN#UID#备注`。取 token 的时机: 客户端刚登录完、或重启客户端后尽快取(文件可能处于明文状态); 若文件一直是密文, 可在客户端登录其他账号前先取。
-- **日志报 401/令牌失效**: token 约 60 天过期, 或该账号在其他设备登录被顶下线。重新登录 WorkBuddy 客户端再取一次(方式一无需操作, 重登即可; 方式二需替换 token)。
+- **日志报"登录文件令牌已被客户端加密"**: 5.6.2 起客户端加密存储令牌, 平台无法自动读取。用仓库根的 `WB_extract.py` 解密提取, 再把结果填进「账号列表」。
+- **日志报 401/令牌失效**: accessToken 有效期约 **28 天**(refreshToken 90 天), 或该账号在其他设备登录被顶下线。重新登录 WorkBuddy 客户端再取一次(方式一无需操作, 重登即可; 方式二需替换 token)。
 - **切换/退出账号后旧 token 还能用吗**: 实测切换登录后旧账号 token 短期内仍有效(直到 JWT 到期或被服务端吊销), 但不能保证长期有效; 若任务报 401, 重新登录该账号取新 token 更新配置。
 - **提示未找到任何账号**: 方式一依赖本机登录文件, 确认这台电脑登录过客户端; 或改用方式二手动填写。
 - **签到接口幂等**: 一天运行多次不会重复发积分, 早晚各跑一次更保险。

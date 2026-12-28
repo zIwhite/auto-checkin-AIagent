@@ -13,7 +13,7 @@
 | 需要什么 | 一台常年开机的机器（NAS / 软路由 / 云服务器 / Mac）跑定时任务 |
 | 要不要抓包 | **不需要**，登录态直接从本地文件读 |
 | 难度 | 低，全程复制粘贴，10 分钟能搞定 |
-| 唯一麻烦 | Token **60 天**过期一次，得手动重登续上 |
+| 唯一麻烦 | Token **28 天**过期一次，得手动重登续上 |
 
 > ⚠️ **安全提醒（务必看）**
 > 你的 `ACCESS_TOKEN` 等价于「完整的账号登录凭证」，拿到它的人可以以你的身份调用接口。
@@ -218,14 +218,15 @@ eyJzzz.eee.fff#u_111222#小号B
 
 ## 8. 三个必须记住的坑
 
-### 坑 1：Token 60 天过期
+### 坑 1：Token 28 天过期
 
+`accessToken` 的有效期是 **28 天**（文件里的 `expiresIn` = 2419200 秒），`refreshToken` 是 90 天。
 `expiresAt` 到期后脚本会开始报 401。
-**处理方式**：重新登录一次 WorkBuddy 客户端 → 重新取 token → 更新环境变量。
+**处理方式**：重新登录一次 WorkBuddy 客户端 → 用 `WB_extract.py` 重新取 token → 更新环境变量。
 
-> 缓解办法：在手机日历里设一个 **每 55 天** 的重复提醒，标题写「换 WorkBuddy token」，到点花 1 分钟重取。
-> 刷新 token 的截止时间是 `refreshExpiresAt`（比 `expiresAt` 晚约 30 天），但脚本一般不实现自动刷新，
-> 所以按 60 天（保险起见 55 天）手动换最稳。
+> 客户端会用 `refreshToken` 自动续期，所以只要客户端常开，accessToken 通常是新的；
+> 但 GitHub Actions 存的是**快照**，无法自动续期，因此需要在到期前手动替换。
+> 现在渠道会在剩余 ≤3 天时通过 WxPusher 提前提醒，按提醒操作即可。
 
 ### 坑 2：积分只有 30 天保质期
 
@@ -315,14 +316,14 @@ tail -20 ~/Library/Logs/workbuddy-checkin.log
 │                 auth\workbuddy-desktop.info               │
 └───────────────────────────────────────────────────────────┘
 
-ACCESS_TOKEN  = auth.accessToken        (eyJ 开头, ~1293 字符)
+ACCESS_TOKEN  = auth.accessToken        (5.6.2 起加密存储, 用 WB_extract.py 解密提取)
 UID           = accounts[].uid          (36 位 UUID)
 
 环境变量名: WORKBUDDY
 变量值格式: ACCESS_TOKEN#UID#备注        (多账号换行分隔)
 
 定时规则:   30 9,20 * * *               (每天 09:30 / 20:30)
-Token 有效期: 60 天
+Token 有效期: 28 天 (refreshToken 90 天)
 积分有效期: 30 天
 ```
 
