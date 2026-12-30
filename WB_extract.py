@@ -18,10 +18,13 @@ import glob
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import time
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 
 DEFAULT_HOME = r"D:\WB\WorkBuddy"
 AUTH_REL = os.path.join("CodeBuddyExtension", "Data", "Public", "auth", "workbuddy-desktop.info")
@@ -101,6 +104,10 @@ try {
   out('ERROR=' + e.message);
   process.exit(1);
 }
+out('REFRESH=' + soft((data.auth || {}).refreshToken));
+out('DOMAIN=' + String((data.auth || {}).domain || ''));
+out('EXPIRESIN=' + String((data.auth || {}).expiresIn || ''));
+out('REFRESHEXPIRESIN=' + String((data.auth || {}).refreshExpiresIn || ''));
 """
 
 
@@ -307,6 +314,208 @@ def do_scan():
     return 0
 
 
+REFRESH_PATHS = (
+    "/api/v1/auth/refresh", "/api/auth/refresh", "/v1/auth/refresh", "/v2/auth/refresh",
+    "/api/v1/oauth/refresh", "/oauth/token", "/api/v1/oauth/token", "/api/v1/login/refresh",
+    "/api/v1/user/refresh-token", "/v2/billing/auth/refresh",
+)
+REFRESH_HOSTS = ("https://www.workbuddy.cn", "https://copilot.tencent.com")
+
+
+def http_post(url, payload, timeout=8):
+    body = json.dumps(payload).encode("utf-8")
+    req = Request(url, data=body, method="POST",
+                  headers={"Content-Type": "application/json",
+                           "User-Agent": "WorkBuddyCheckin/1.4"})
+    try:
+        with urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read().decode("utf-8", "replace")
+    except HTTPError as e:
+        return e.code, e.read().decode("utf-8", "replace")
+    except URLError as e:
+        return 0, "URLError: %s" % e
+    except Exception as e:  # noqa: BLE001
+        return 0, "ERROR: %s" % e
+
+
+def redact(text, limit=180):
+    """把响应里的长 token 打码, 避免把凭证贴到聊天里。"""
+    text = re.sub(r"[A-Za-z0-9_\-]{60,}", lambda m: "%s...(len=%d)" % (m.group(0)[:8], len(m.group(0))),
+                  text)
+    return text.replace("\n", " ")[:limit]
+
+
+def discover_client_strings(home):
+    """扫客户端资源包, 找出刷新接口线索。
+
+    返回 (refresh_urls, auth_urls, contexts):
+      refresh_urls  带 refresh/token 的完整 URL
+      auth_urls     带 auth/login/oauth 的完整 URL(用于判断鉴权域名与路径风格)
+      contexts      出现 "refresh" 字样处的上下文片段(常能直接看出接口地址)
+    """
+    roots = glob.glob(os.path.join(home, "versions", "*", "resources"))
+    roots.append(os.path.join(home, "resources"))
+    pattern = re.compile(rb"https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]{6,200}")
+    keyword = re.compile(rb"refresh", re.I)
+    refresh_urls, auth_urls, contexts = [], [], []
+    seen_url, seen_ctx, total = set(), set(), 0
+    for root in roots:
+        for dirpath, _dirs, files in os.walk(root):
+            for name in files:
+                path = os.path.join(dirpath, name)
+                if not name.lower().endswith((".js", ".mjs", ".cjs", ".json", ".asar")):
+                    continue
+                try:
+                    if os.path.getsize(path) > 40 * 1024 * 1024 or total > 400 * 1024 * 1024:
+                        continue
+                    with open(path, "rb") as f:
+                        blob = f.read()
+                except OSError:
+                    continue
+                total += len(blob)
+                for match in pattern.findall(blob):
+                    url = match.decode("utf-8", "replace").strip("\",')")
+                    low = url.lower()
+                    if url in seen_url or "logout" in low:
+                        continue
+                    seen_url.add(url)
+                    if "refresh" in low or "token" in low:
+                        refresh_urls.append(url)
+                    elif "auth" in low or "login" in low or "oauth" in low:
+                        auth_urls.append(url)
+                for hit in keyword.finditer(blob):
+                    start = max(0, hit.start() - 130)
+                    window = blob[start:hit.end() + 130]
+                    text = "".join(chr(b) if 32 <= b < 127 else " " for b in window)
+                    text = " ".join(text.split())
+                    if text in seen_ctx:
+                        continue
+                    if not any(k in text for k in ("/", "url", "Url", "URL", "path", "api")):
+                        continue
+                    seen_ctx.add(text)
+                    if len(contexts) < 40:
+                        contexts.append(text)
+    return refresh_urls[:30], auth_urls[:40], contexts
+
+
+def do_probe():
+    """探测 refreshToken 换 accessToken 的官方端点, 成功与否都打印证据。"""
+    path, _found = pick_auth_file()
+    if not path or not os.path.isfile(path):
+        print("未找到 workbuddy-desktop.info")
+        return 1
+    with open(path, "rb") as fb:
+        data = json.loads(fb.read().decode("utf-8-sig"))
+    auth = data.get("auth") or {}
+    refresh = auth.get("refreshToken")
+    domain = str(auth.get("domain") or "")
+    refresh_span = auth.get("refreshExpiresIn")
+    if isinstance(refresh, dict):
+        print("登录文件:", path)
+        print("refreshToken 是加密信封, 正在解密...")
+        fields, err = client_dump(path)
+        if err:
+            print(err)
+            return 1
+        refresh = fields.get("REFRESH") or ""
+        domain = fields.get("DOMAIN") or domain
+        if fields.get("REFRESHEXPIRESIN"):
+            refresh_span = fields["REFRESHEXPIRESIN"]
+    if not refresh:
+        print("登录文件里没有 refreshToken, 无法自动续期")
+        return 1
+
+    print("登录文件:", path)
+    print("auth.domain:", domain or "(空)")
+    if isinstance(refresh_span, (int, float, str)) and str(refresh_span).isdigit():
+        print("refreshToken 有效期: %d 天" % round(int(refresh_span) / 86400.0, 1))
+    print("refreshToken: %s...(共 %d 字符)" % (refresh[:8], len(refresh)))
+
+    home = os.environ.get("WORKBUDDY_HOME", DEFAULT_HOME)
+    print("\n在客户端资源里搜索刷新接口...")
+    refresh_urls, auth_urls, contexts = discover_client_strings(home)
+    for url in refresh_urls:
+        print("  refresh:", url)
+    for url in auth_urls[:12]:
+        print("  auth   :", url)
+    if contexts:
+        print("  含 refresh 的代码片段(前 8 条):")
+        for text in contexts[:8]:
+            print("    ...", text[:220])
+    if not (refresh_urls or auth_urls or contexts):
+        print("   (没搜到任何线索, 改用内置候选)")
+
+    hosts = []
+    if domain:
+        hosts.append(domain if domain.startswith("http") else "https://" + domain)
+    hosts.extend(REFRESH_HOSTS)
+    # 代码片段里的相对路径(如 "/v2/user/auth/refresh")拼上域名, 往往就是真接口
+    hint_paths = []
+    for text in contexts:
+        for path in re.findall(r"/[/A-Za-z0-9._\-]{2,90}refresh[A-Za-z0-9._/\-]{0,60}", text,
+                               re.I):
+            if path.startswith("//") or "http" in path.lower():
+                continue
+            if path not in hint_paths:
+                hint_paths.append(path)
+    for path in hint_paths[:10]:
+        print("  路径线索:", path)
+    candidates = list(refresh_urls)
+    for host in hosts:
+        for path in hint_paths:
+            candidates.append(host.rstrip("/") + path)
+    for host in hosts:
+        for api in REFRESH_PATHS:
+            candidates.append(host.rstrip("/") + api)
+    seen, ordered = set(), []
+    for url in candidates:
+        if url not in seen:
+            seen.add(url)
+            ordered.append(url)
+
+    bodies = ({"refreshToken": refresh},
+              {"grant_type": "refresh_token", "refresh_token": refresh})
+    print("\n逐个尝试 %d 个候选端点(每个最多 8 秒)..." % len(ordered))
+    for url in ordered[:40]:
+        for index, body in enumerate(bodies):
+            status, text = http_post(url, body)
+            if status == 0:
+                print("  网络错误 %s -> %s" % (url, text[:80]))
+                break
+            print("  [%s] %s  %s" % (status, url, redact(text)))
+            if status == 200 and ("accessToken" in text or "access_token" in text):
+                print("\n✅ 可用端点: %s" % url)
+                print("   请求体字段: %s" % ", ".join(sorted(body.keys())))
+                return 0
+            if status not in (400, 404, 405, 415):
+                break
+            if index == 0 and status == 400:
+                continue  # 换一种请求体再试
+            break
+    print("\n❌ 没找到可用端点")
+    return 1
+
+
+def client_dump(path):
+    """用客户端 node 模式解密登录文件, 返回 (字段字典, 错误信息)。"""
+    home = os.environ.get("WORKBUDDY_HOME", DEFAULT_HOME)
+    exe = find_app_exe(home)
+    if not exe:
+        return None, (r"没找到能进 node 模式的客户端主程序, 通常位于 %s\versions\<版本>\WorkBuddy-app.exe"
+                      % home)
+    env = os.environ.copy()
+    env["ELECTRON_RUN_AS_NODE"] = "1"
+    env.pop("NODE_OPTIONS", None)
+    env["WB_AUTH_FILE"] = path
+    proc = run(exe, DECRYPT_JS, env)
+    fields = {"_exe": exe}
+    for line in (proc.stdout or "").splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            fields[key] = value
+    return fields, None
+
+
 def run(exe, js, env):
     handle, path = tempfile.mkstemp(prefix="wb_", suffix=".js")
     with os.fdopen(handle, "w", encoding="utf-8") as f:
@@ -416,6 +625,8 @@ def account_label():
 def main():
     if "--scan" in sys.argv:
         return do_scan()
+    if "--probe" in sys.argv:
+        return do_probe()
     label = account_label()
     path, found = pick_auth_file()
     if not path or not os.path.isfile(path):
@@ -449,36 +660,23 @@ def main():
     if isinstance(token, str) and token and uid:
         line = "%s#%s#%s" % (token, uid, label)
     elif isinstance(token, dict):
-        home = os.environ.get("WORKBUDDY_HOME", DEFAULT_HOME)
         print("accessToken 是加密信封, 正在定位客户端主程序...")
-        exe = find_app_exe(home)
-        if not exe:
-            print("没找到能进 node 模式的客户端主程序。")
-            print(r"通常位于 %s\versions\<版本>\WorkBuddy-app.exe" % home)
+        fields, err = client_dump(path)
+        if err:
+            print(err)
             print("可用 WORKBUDDY_CLIENT_EXE 指定完整路径后重试。")
             return 1
-        print("使用客户端:", exe)
-        env = os.environ.copy()
-        env["ELECTRON_RUN_AS_NODE"] = "1"
-        env.pop("NODE_OPTIONS", None)
-        env["WB_AUTH_FILE"] = path
-        proc = run(exe, DECRYPT_JS, env)
-        for out in (proc.stdout or "").splitlines():
-            if out.startswith("RESULT="):
-                body = out[len("RESULT="):]
-                parts = body.split("#")
-                if len(parts) >= 2:
-                    line = "%s#%s#%s" % (parts[0], parts[1], label)
-            elif out.startswith("ERROR="):
-                print("解密失败:", out[len("ERROR="):])
-            elif out.startswith("ENVELOPES="):
-                print("文件内加密字段:", out[len("ENVELOPES="):] or "(无)")
-            elif out.startswith("PROFILE="):
-                profile = out[len("PROFILE="):].split("\x01")
+        print("使用客户端:", fields.get("_exe"))
+        if "ENVELOPES" in fields:
+            print("文件内加密字段:", fields.get("ENVELOPES") or "(无)")
+        if fields.get("PROFILE"):
+            profile = fields["PROFILE"].split("\x01")
+        if fields.get("ERROR"):
+            print("解密失败:", fields["ERROR"])
+        parts = (fields.get("RESULT") or "").split("#")
+        if len(parts) >= 2:
+            line = "%s#%s#%s" % (parts[0], parts[1], label)
         if not line:
-            for err in (proc.stderr or "").splitlines()[:3]:
-                if err.strip():
-                    print("客户端:", err.strip())
             return 1
     else:
         print("登录态里没有可用的 accessToken")
