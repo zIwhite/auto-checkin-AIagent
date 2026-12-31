@@ -27,19 +27,24 @@ DEFAULT_API_BASE = "https://copilot.tencent.com"
 RESOURCE_BODY = {"PageNumber": 1, "PageSize": 100, "ProductCode": "p_tcaca",
                  "Status": [0, 3], "OnlyValidPeriod": True}
 WXPUSHER_API = "https://wxpusher.zjiecode.com/api/send/message"
+# refreshToken 换 accessToken 的官方接口(请求头 X-Refresh-Token, 返回会轮换 refreshToken)
+REFRESH_URL = "https://www.workbuddy.cn/v2/plugin/auth/token/refresh"
+REFRESH_ORIGIN = "https://www.workbuddy.cn"
+# 轮换后的 refreshToken 落盘路径(由工作流通过缓存还原/保存)
+TOKEN_STORE_ENV = "WB_TOKEN_STORE"
 # 令牌剩余天数小于等于该值时, 在推送里提醒更新 Secret
 EXPIRY_WARN_DAYS = 3
 
 META = {
     "name": "WorkBuddy 每日积分签到",
-    "version": "1.4.0",
+    "version": "1.5.0",
     "author": "xuwangcheng",
-    "description": "WorkBuddy(腾讯 CodeBuddy) 每日签到领积分。支持多账号; 留空账号配置时自动读取本机客户端登录文件。",
+    "description": "WorkBuddy(腾讯 CodeBuddy) 每日签到领积分。支持多账号; 支持 refreshToken 自动续期; 留空账号配置时自动读取本机客户端登录文件。",
     "config_schema": [
         {
             "key": "accounts", "label": "账号列表", "type": "textarea", "required": False,
-            "placeholder": "ACCESS_TOKEN#UID#备注\nACCESS_TOKEN#UID#备注",
-            "help": "每行一个账号, 格式: ACCESS_TOKEN#UID#备注(备注可省略)。留空则自动读取本机 WorkBuddy 客户端登录文件。",
+            "placeholder": "rt:REFRESH_TOKEN#UID#备注\nACCESS_TOKEN#UID#备注",
+            "help": "每行一个账号: TOKEN#UID#备注(备注可省略)。TOKEN 填 rt: 开头的是 refreshToken(90 天, 每次自动换新并轮换), 否则按 accessToken 处理。留空则自动读取本机 WorkBuddy 客户端登录文件。",
         },
         {"key": "dry_run", "label": "仅测试(不实际请求)", "type": "bool", "default": False},
         {"key": "wxpusher_app_token", "label": "WxPusher AppToken(可选)", "type": "password",
@@ -51,6 +56,77 @@ META = {
 
 def log(msg):
     print("[%s] %s" % (datetime.datetime.now().strftime("%H:%M:%S"), msg), flush=True)
+
+
+def read_token_store():
+    """读取轮换后的 refreshToken 存储: {uid: refreshToken}。"""
+    path = os.environ.get(TOKEN_STORE_ENV)
+    if not path or not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            store = json.load(f)
+        return {str(k): str(v) for k, v in store.items() if v}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_token_store(store):
+    path = os.environ.get(TOKEN_STORE_ENV)
+    if not path or not store:
+        return
+    try:
+        folder = os.path.dirname(path)
+        if folder:
+            os.makedirs(folder, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(store, f, ensure_ascii=False)
+    except OSError as e:
+        log("写入令牌存储失败: %s" % e)
+
+
+def apply_token_store(accounts):
+    """用存储里的新 refreshToken 覆盖配置里的旧值(轮换后旧值已失效)。"""
+    store = read_token_store()
+    for acc in accounts:
+        if acc.get("mode") != "refresh":
+            continue
+        newer = store.get(acc["uid"])
+        if newer and newer != acc["token"]:
+            acc["token"] = newer
+            acc["store_used"] = True
+
+
+def exchange_refresh_token(refresh_token):
+    """用 refreshToken 换 accessToken, 返回 (access, new_refresh, error)。"""
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "X-Refresh-Token": refresh_token,
+        "Origin": REFRESH_ORIGIN,
+        "Referer": REFRESH_ORIGIN + "/",
+        "User-Agent": "WorkBuddyCheckin/1.5",
+    }
+    req = Request(REFRESH_URL, data=b"{}", headers=headers, method="POST")
+    try:
+        with urlopen(req, timeout=25) as resp:
+            status, body = resp.status, resp.read().decode("utf-8", "replace")
+    except HTTPError as e:
+        status, body = e.code, e.read().decode("utf-8", "replace")
+    except URLError as e:
+        return None, None, "刷新请求失败: %s" % e
+
+    try:
+        obj = json.loads(body)
+    except ValueError:
+        return None, None, "刷新返回非 JSON(status=%s)" % status
+    data = obj.get("data") if isinstance(obj.get("data"), dict) else obj
+    access = data.get("access_token") or data.get("accessToken")
+    new_refresh = data.get("refresh_token") or data.get("refreshToken")
+    if status == 200 and access:
+        return access, new_refresh, None
+    msg = obj.get("msg") or obj.get("message") or body[:120]
+    return None, None, "刷新失败 status=%s code=%s msg=%s" % (status, obj.get("code"), msg)
 
 
 def token_file_candidates():
@@ -67,7 +143,12 @@ def token_file_candidates():
 
 
 def parse_account_line(line):
-    """解析单行: ACCESS_TOKEN#UID#备注 -> dict。备注可省略, 可含 '#'。"""
+    """解析单行: TOKEN#UID#备注 -> dict。备注可省略, 可含 '#'。
+
+    TOKEN 支持两种:
+      - accessToken (JWT, 28 天): 直接用
+      - refreshToken (90 天, 会自动续期): 写 "rt:xxxx" 前缀, 或不带点的字符串(自动识别)
+    """
     line = (line or "").strip()
     if not line:
         return None
@@ -77,7 +158,12 @@ def parse_account_line(line):
     remark = "#".join(parts[2:]).strip() if len(parts) > 2 else ""
     if not token or not uid:
         return None
-    return {"token": token, "uid": uid, "remark": remark or "(未备注)"}
+    mode = "refresh" if token.count(".") != 2 else "access"
+    if token.lower().startswith("rt:"):
+        token, mode = token[3:].strip(), "refresh"
+        if not token:
+            return None
+    return {"token": token, "uid": uid, "remark": remark or "(未备注)", "mode": mode}
 
 
 def load_accounts(config, notes=None):
@@ -88,6 +174,7 @@ def load_accounts(config, notes=None):
             acc["src"] = "<任务配置>"
             accounts.append(acc)
     if accounts:
+        apply_token_store(accounts)
         return accounts
 
     for path in token_file_candidates():
@@ -254,6 +341,30 @@ def query_balance(token, uid, url):
 
 def run_account(acc, dry):
     remark, token, uid = acc["remark"], acc["token"], acc["uid"]
+    mode = acc.get("mode", "access")
+    new_refresh = None
+
+    if mode == "refresh" and not dry:
+        log("账号[%s] 使用 refreshToken 换新 accessToken%s" % (
+            remark, " (来自轮换存储)" if acc.get("store_used") else ""))
+        access, new_refresh, error = exchange_refresh_token(token)
+        if not access:
+            if "401" in str(error):
+                error = "%s (refreshToken 已失效, 请用 WB_extract.py --refresh 重新提取)" % error
+            log("账号[%s] ❌ %s" % (remark, error))
+            return {"remark": remark, "ok": False, "msg": error, "before": None, "after": None,
+                    "gained": None, "expires_at": None, "mode": mode}
+        token = access
+        if new_refresh and new_refresh != acc["token"]:
+            log("账号[%s] refreshToken 已轮换, 将写入存储" % remark)
+
+    if dry:
+        log("账号[%s] [dry-run] 跳过实际请求" % remark)
+        return {"remark": remark, "ok": None, "msg": "[dry-run] 未执行",
+                "before": None, "after": None, "gained": None,
+                "expires_at": (datetime.datetime.fromtimestamp(decode_exp(token)).strftime(
+                    "%Y-%m-%d %H:%M:%S") if mode == "access" and decode_exp(token) else None),
+                "mode": mode}
 
     exp = decode_exp(token)
     expires_at = (datetime.datetime.fromtimestamp(exp).strftime("%Y-%m-%d %H:%M:%S")
@@ -261,12 +372,6 @@ def run_account(acc, dry):
     if exp:
         remain = datetime.datetime.fromtimestamp(exp) - datetime.datetime.now()
         log("账号[%s] 已加载(uid=%s, 令牌剩余 ~%s)" % (remark, uid, str(remain).split(".")[0]))
-
-    if dry:
-        log("账号[%s] [dry-run] 跳过实际请求" % remark)
-        return {"remark": remark, "ok": None, "msg": "[dry-run] 未执行",
-                "before": None, "after": None, "gained": None,
-                "expires_at": expires_at}
 
     checkin_url, resource_url = endpoints(token)
     log("账号[%s] 接口域名: %s" % (remark, urlparse(checkin_url).netloc))
@@ -287,8 +392,12 @@ def run_account(acc, dry):
         gained = after - before
     else:
         gained = None
-    return {"remark": remark, "ok": ok, "msg": msg, "before": before, "after": after,
-            "gained": gained, "expires_at": expires_at}
+    result = {"remark": remark, "ok": ok, "msg": msg, "before": before, "after": after,
+              "gained": gained, "expires_at": expires_at, "mode": mode}
+    if new_refresh:
+        result["new_refresh"] = new_refresh
+        result["access_expires_at"] = expires_at
+    return result
 
 
 def wxpusher_send(config, title, content):
@@ -343,7 +452,14 @@ def run(config):
         # 供 GitHub Actions 随机时间门控使用: 只查今日是否已签到, 不发签到请求
         results = []
         for acc in accounts:
-            checked = query_checked(acc["token"], acc["uid"])
+            token = acc["token"]
+            if acc.get("mode") == "refresh":
+                token, _new, error = exchange_refresh_token(token)
+                if not token:
+                    log("账号[%s] %s" % (acc["remark"], error))
+                    results.append({"remark": acc["remark"], "checked_in": None})
+                    continue
+            checked = query_checked(token, acc["uid"])
             state = "已签到" if checked is True else "未签到" if checked is False else "未知"
             log("账号[%s] 今日签到状态: %s" % (acc["remark"], state))
             results.append({"remark": acc["remark"], "checked_in": checked})
@@ -356,6 +472,18 @@ def run(config):
 
     log("共加载 %d 个账号, 开始签到%s" % (len(accounts), " [dry-run]" if dry else ""))
     results = [run_account(acc, dry) for acc in accounts]
+
+    # refreshToken 每次刷新都会轮换, 必须落盘, 否则下次运行就掉线
+    if not dry:
+        store = read_token_store()
+        rotated = 0
+        for acc, result in zip(accounts, results):
+            if result.get("new_refresh"):
+                store[acc["uid"]] = result["new_refresh"]
+                rotated += 1
+        if rotated:
+            write_token_store(store)
+            log("已保存 %d 个账号的新 refreshToken" % rotated)
 
     ok_count = sum(1 for r in results if r.get("ok") is True)
     fail_count = sum(1 for r in results if r.get("ok") is False)

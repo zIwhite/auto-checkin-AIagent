@@ -661,6 +661,7 @@ def main():
 
     line = None
     profile = None
+    fields = None
     if isinstance(token, str) and token and uid:
         line = "%s#%s#%s" % (token, uid, label)
     elif isinstance(token, dict):
@@ -685,6 +686,23 @@ def main():
     else:
         print("登录态里没有可用的 accessToken")
         return 1
+
+    output_line = None
+    if "--refresh" in sys.argv:
+        refresh_value = auth.get("refreshToken")
+        if isinstance(refresh_value, dict):
+            if fields is None:
+                fields, err = client_dump(path)
+                if err:
+                    print(err)
+                    return 1
+            refresh_value = fields.get("REFRESH") or ""
+        if not refresh_value:
+            print("登录文件里没有 refreshToken")
+            return 1
+        output_line = "rt:%s#%s#%s" % (refresh_value, uid, label)
+        print("已改用 refreshToken 模式(有效期 90 天, 每次刷新会自动轮换)")
+        print("提示: 用这种方式后, 客户端那份登录态在下次刷新时可能失效, 需要时重新登录即可")
 
     expire = jwt_expire(line.split("#")[0])
     if expire:
@@ -746,11 +764,13 @@ def main():
         "at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     })
 
+    output_line = output_line or line
     print("\n复制下面这一整行, 填入 GitHub Secret WORKBUDDY_ACCOUNTS:")
-    print(line)
-    if copy_to_clipboard(line):
+    print(output_line)
+    if copy_to_clipboard(output_line):
         print("\n(已复制到剪贴板)")
     print("(当前备注「%s」; 要给另一个账号换备注: python WB_extract.py --label 小号)" % label)
+    print("(想用 90 天有效且能自动续期的 refreshToken: 加 --refresh 重新生成这一行)")
     return 0
 
 

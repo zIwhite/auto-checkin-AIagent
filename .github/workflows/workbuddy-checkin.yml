@@ -91,6 +91,16 @@ jobs:
           path: .alert-sent
           key: wb-alert-${{ steps.date.outputs.day }}
 
+      # refreshToken 每次刷新都会轮换, 必须跨运行保存, 否则下次就用旧值掉线
+      - name: restore token store
+        id: tokencache
+        if: steps.gate.outputs.skip == '0'
+        uses: actions/cache/restore@v4
+        with:
+          path: .wb-tokens
+          key: wb-tokens-${{ github.run_id }}
+          restore-keys: wb-tokens-
+
       - name: run workbuddy checkin
         id: checkin
         if: steps.gate.outputs.skip == '0'
@@ -98,6 +108,7 @@ jobs:
           ACCOUNTS: ${{ secrets.WORKBUDDY_ACCOUNTS }}
           WXPUSHER_APP_TOKEN: ${{ secrets.WXPUSHER_APP_TOKEN }}
           WXPUSHER_UID: ${{ secrets.WXPUSHER_UID }}
+          WB_TOKEN_STORE: .wb-tokens/accounts.json
           # 今日已推过失败告警时, 不再重复推送(避免一天 10 条刷屏)
           ALERT_SUPPRESS: ${{ steps.alertcache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
@@ -149,6 +160,16 @@ jobs:
         with:
           path: .alert-sent
           key: wb-alert-${{ steps.date.outputs.day }}
+
+      # 保存轮换后的 refreshToken; 键名带 run_id 保证每次都是新条目,
+      # restore-keys 前缀匹配会拿到最新的那一份
+      - name: save token store
+        if: always() && steps.gate.outputs.skip == '0' && hashFiles('.wb-tokens/**') != ''
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .wb-tokens
+          key: wb-tokens-${{ github.run_id }}
 
       - name: keep alive
         if: always() && github.event_name == 'schedule'

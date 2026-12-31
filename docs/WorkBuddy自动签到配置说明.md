@@ -218,15 +218,27 @@ eyJzzz.eee.fff#u_111222#小号B
 
 ## 8. 三个必须记住的坑
 
-### 坑 1：Token 28 天过期
+### 坑 1：Token 过期（accessToken 28 天 / refreshToken 90 天）
 
-`accessToken` 的有效期是 **28 天**（文件里的 `expiresIn` = 2419200 秒），`refreshToken` 是 90 天。
-`expiresAt` 到期后脚本会开始报 401。
-**处理方式**：重新登录一次 WorkBuddy 客户端 → 用 `WB_extract.py` 重新取 token → 更新环境变量。
+`accessToken` 有效期 **28 天**（`expiresIn` = 2419200 秒），`refreshToken` **90 天**。
 
-> 客户端会用 `refreshToken` 自动续期，所以只要客户端常开，accessToken 通常是新的；
-> 但 GitHub Actions 存的是**快照**，无法自动续期，因此需要在到期前手动替换。
-> 现在渠道会在剩余 ≤3 天时通过 WxPusher 提前提醒，按提醒操作即可。
+**推荐做法：用 `rt:` 形式的 refreshToken，可完全自动续期**
+
+```bat
+python WB_extract.py --refresh --label 主号
+```
+
+渠道运行时调用 `POST https://www.workbuddy.cn/v2/plugin/auth/token/refresh`
+（请求头 `X-Refresh-Token`）换取新 accessToken。注意服务端**每次刷新都会轮换
+refreshToken**，旧值立即失效，所以新值必须落盘：
+
+- 平台自建任务：渠道写到运行目录，自动维护；
+- GitHub Actions：写到 `actions/cache` 的 `wb-tokens-*`，工作流每次还原/保存。
+
+只要每天有运行，缓存不会过期，这条链可以无限续下去，不用再手动换 token。
+副作用：轮换后客户端里那份登录态在下次刷新时会失效，重新登录客户端即可，不影响签到。
+
+> 仍在用 28 天 accessToken 的快照模式时，渠道会在剩余 ≤3 天推送提醒。
 
 ### 坑 2：积分只有 30 天保质期
 
