@@ -27,7 +27,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 DEFAULT_HOME = r"D:\WB\WorkBuddy"
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 AUTH_REL = os.path.join("CodeBuddyExtension", "Data", "Public", "auth", "workbuddy-desktop.info")
 # 5.13 起的新位置: %USERPROFILE%\.workbuddy\auth\workbuddy-desktop.info
 NEW_AUTH_REL = os.path.join(".workbuddy", "auth", "workbuddy-desktop.info")
@@ -625,6 +625,7 @@ def account_label():
 
 def main():
     print("WB_extract v%s (Python %s, %s)" % (VERSION, sys.version.split()[0], sys.platform))
+    print("支持参数: --refresh(输出 rt: 开头的 refreshToken) --label 备注 --scan --probe")
     if "--version" in sys.argv:
         return 0
     if "--scan" in sys.argv:
@@ -765,12 +766,16 @@ def main():
     })
 
     output_line = output_line or line
+    is_refresh = output_line.startswith("rt:")
+    print("\n这一行是: %s" % ("refreshToken (rt: 开头, 90 天, 可自动续期)"
+                          if is_refresh else "accessToken (28 天快照, 到期需重新提取)"))
     print("\n复制下面这一整行, 填入 GitHub Secret WORKBUDDY_ACCOUNTS:")
     print(output_line)
     if copy_to_clipboard(output_line):
         print("\n(已复制到剪贴板)")
     print("(当前备注「%s」; 要给另一个账号换备注: python WB_extract.py --label 小号)" % label)
-    print("(想用 90 天有效且能自动续期的 refreshToken: 加 --refresh 重新生成这一行)")
+    if not is_refresh:
+        print("(想要 90 天且自动续期的那一行: 加 --refresh, 即 python WB_extract.py --refresh)")
     return 0
 
 
