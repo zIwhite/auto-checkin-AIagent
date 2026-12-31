@@ -27,6 +27,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 DEFAULT_HOME = r"D:\WB\WorkBuddy"
+VERSION = "1.5.0"
 AUTH_REL = os.path.join("CodeBuddyExtension", "Data", "Public", "auth", "workbuddy-desktop.info")
 # 5.13 起的新位置: %USERPROFILE%\.workbuddy\auth\workbuddy-desktop.info
 NEW_AUTH_REL = os.path.join(".workbuddy", "auth", "workbuddy-desktop.info")
@@ -623,6 +624,9 @@ def account_label():
 
 
 def main():
+    print("WB_extract v%s (Python %s, %s)" % (VERSION, sys.version.split()[0], sys.platform))
+    if "--version" in sys.argv:
+        return 0
     if "--scan" in sys.argv:
         return do_scan()
     if "--probe" in sys.argv:
