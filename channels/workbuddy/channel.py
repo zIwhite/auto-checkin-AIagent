@@ -86,13 +86,14 @@ def write_token_store(store):
 
 
 def apply_token_store(accounts):
-    """用存储里的新 refreshToken 覆盖配置里的旧值(轮换后旧值已失效)。"""
+    """存储里的 refreshToken 优先(轮换后配置那份已失效), 但保留配置值做回退。"""
     store = read_token_store()
     for acc in accounts:
         if acc.get("mode") != "refresh":
             continue
         newer = store.get(acc["uid"])
         if newer and newer != acc["token"]:
+            acc["config_token"] = acc["token"]   # Secret 里的值, 存储失效时回退用它
             acc["token"] = newer
             acc["store_used"] = True
 
@@ -349,15 +350,34 @@ def run_account(acc, dry):
     new_refresh = None
 
     if mode == "refresh" and not dry:
-        log("账号[%s] 使用 refreshToken 换新 accessToken%s" % (
-            remark, " (来自轮换存储)" if acc.get("store_used") else ""))
-        access, new_refresh, error = exchange_refresh_token(token)
+        # 依次尝试: 轮换存储里的值 -> 配置(Secret)里的值。
+        # 存储值可能因为该账号在别处重新登录而被吊销, 这时必须回退到 Secret 的新值
+        candidates = []
+        if acc.get("store_used"):
+            candidates.append(("轮换存储", token))
+        secret_value = acc.get("config_token")
+        if secret_value and secret_value != token:
+            candidates.append(("Secret", secret_value))
+        if not candidates:
+            candidates.append(("配置", token))
+
+        access, new_refresh, error = None, None, None
+        for source, value in candidates:
+            log("账号[%s] 使用 refreshToken 换新 accessToken(来源: %s)" % (remark, source))
+            access, new_refresh, err = exchange_refresh_token(value)
+            if access:
+                if source != candidates[0][0] and len(candidates) > 1:
+                    log("账号[%s] 存储里的 refreshToken 已失效, 已回退到配置并覆盖存储" % remark)
+                break
+            error = err
+            log("账号[%s] %s 的 refreshToken 不可用: %s" % (remark, source, err))
         if not access:
             if "401" in str(error):
                 error = "%s (refreshToken 已失效, 请用 WB_extract.py --refresh 重新提取)" % error
             log("账号[%s] ❌ %s" % (remark, error))
             return {"remark": remark, "ok": False, "msg": error, "before": None, "after": None,
-                    "gained": None, "expires_at": None, "mode": mode}
+                    "gained": None, "expires_at": None, "mode": mode,
+                    "rotated": False}
         token = access
         if new_refresh and new_refresh != acc["token"]:
             log("账号[%s] refreshToken 已轮换, 将写入存储" % remark)
