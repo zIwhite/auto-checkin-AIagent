@@ -401,10 +401,12 @@ def run_account(acc, dry):
 
 
 def wxpusher_send(config, title, content):
+    """推送通知, 返回是否真的发出(没配 AppToken/UID 时返回 False)。"""
     app_token = str(config.get("wxpusher_app_token") or "").strip()
     uid = str(config.get("wxpusher_uid") or "").strip()
     if not app_token or not uid:
-        return
+        log("未配置 WxPusher, 跳过推送")
+        return False
     try:
         payload = {"appToken": app_token, "uids": [uid], "topicIds": [],
                    "summary": title, "content": content.replace("\n", "<br>"),
@@ -413,9 +415,12 @@ def wxpusher_send(config, title, content):
                       headers={"Content-Type": "application/json;charset=utf-8"}, method="POST")
         with urlopen(req, timeout=10) as resp:
             rj = json.loads(resp.read().decode("utf-8", "replace"))
-        log("WxPusher 推送%s" % ("成功" if rj.get("code") == 1000 else "失败: %s" % rj.get("msg")))
-    except Exception as e:
+        ok = rj.get("code") == 1000
+        log("WxPusher 推送%s" % ("成功" if ok else "失败: %s" % rj.get("msg")))
+        return ok
+    except Exception as e:  # noqa: BLE001
         log("WxPusher 推送异常: %s" % e)
+        return False
 
 
 def expiry_warning(expires_at):
@@ -496,6 +501,9 @@ def run(config):
     else:
         title = "WorkBuddy 签到 %d成功 %d失败" % (ok_count, fail_count)
 
+    if not dry and all(acc.get("mode") == "refresh" for acc in accounts):
+        title += " [自动续期]"
+
     # 状态消息附带各账号当前积分(签到后), 界面任务列表直接可见
     if not dry:
         if len(results) == 1:
@@ -509,30 +517,59 @@ def run(config):
     lines = ["📅 %s 每日签到 (共 %d 个账号)" % (date_str, len(results)), "─" * 28]
     for r in results:
         mark = "✅" if r.get("ok") is True else "➖" if r.get("ok") is None else "❌"
-        lines.append("【%s】%s %s" % (r["remark"], mark, r["msg"]))
-        if r.get("dry"):
+        if r.get("ok") is True:
+            # 成功项压成一行, 积分仍保留
+            tail = ""
+            if not r.get("dry") and r.get("after") is not None:
+                tail = " · 积分 %s→%s" % (
+                    "?" if r["before"] is None else r["before"], r["after"])
+                if r["gained"]:
+                    tail += " (+%d)" % r["gained"]
+            lines.append("【%s】%s %s%s" % (r["remark"], mark, r["msg"], tail))
             continue
-        lines.append("  总积分(前→后): %s → %s" % (
-            "未知" if r["before"] is None else r["before"],
-            "未知" if r["after"] is None else r["after"]))
-        if r["gained"] is not None:
-            lines.append("  本次获得: %s" % ("0 (已签到/无增量)" if r["gained"] == 0 else "+%d" % r["gained"]))
+        lines.append("【%s】%s %s" % (r["remark"], mark, r["msg"]))
+        if not r.get("dry"):
+            lines.append("  积分: %s" % ("未知" if r["after"] is None else r["after"]))
 
-    # 401 = 令牌过期, 属于必须人工处理的情况, 单独标出来
+    # 自动续期状态: 哪些账号这轮换到了新 refreshToken
+    renew = []
+    for r, acc in zip(results, accounts):
+        if acc.get("mode") != "refresh" or r.get("dry"):
+            continue
+        if r.get("new_refresh"):
+            renew.append("%s ✅已换新%s" % (r["remark"], "(存储命中)" if acc.get("store_used") else ""))
+        elif r.get("ok") is False:
+            renew.append("%s ❌中断" % r["remark"])
+    if renew:
+        lines.append("续期: " + " · ".join(renew))
+
+    # 401 = 令牌失效, 属于必须人工处理的情况, 按令牌模式给不同指引
+    failed_modes = {acc.get("mode") for r, acc in zip(results, accounts) if r.get("ok") is False}
     auth_failed = [r["remark"] for r in results if r.get("msg") and "401" in str(r["msg"])]
     if auth_failed:
         title = "⚠ " + title
-        lines += [
-            "",
-            "⚠ 令牌已失效, 签到无法继续, 需人工处理:",
-            "1. 重新登录 WorkBuddy 客户端",
-            "2. 运行 WB_extract.py 重新提取令牌",
-            "3. 更新 GitHub secret WORKBUDDY_ACCOUNTS",
-        ]
+        lines.append("")
+        if "refresh" in failed_modes:
+            lines += [
+                "⚙ 自动续期中断(refreshToken 已失效):",
+                "1. 登录该账号的 WorkBuddy 客户端",
+                "2. 运行 WB_extract.py --refresh --label <备注>",
+                "3. 更新 GitHub secret WORKBUDDY_ACCOUNTS",
+                "4. 顺带检查 Actions → Caches 里 wb-tokens-* 是否丢失",
+            ]
+        if "access" in failed_modes:
+            lines += [
+                "🔑 令牌已失效(快照模式):",
+                "1. 重新登录 WorkBuddy 客户端",
+                "2. 运行 WB_extract.py 重新提取",
+                "3. 更新 GitHub secret WORKBUDDY_ACCOUNTS",
+            ]
 
-    # 到期提醒: 剩余 <= EXPIRY_WARN_DAYS 天时提前通知, 避免再次静默失效
+    # 到期提醒: 只对快照(accessToken)账号有意义; 自动续期账号的令牌每轮都会换新
     warns = []
-    for r in results:
+    for r, acc in zip(results, accounts):
+        if acc.get("mode") == "refresh":
+            continue
         tip = expiry_warning(r.get("expires_at"))
         if tip:
             warns.append("【%s】%s" % (r["remark"], tip))
@@ -549,14 +586,17 @@ def run(config):
         if str(os.environ.get("ALERT_SUPPRESS") or "").strip() == "1":
             log("今日已推送过通知, 本次跳过推送")
         else:
-            wxpusher_send(config, title, content)
-            pushed = True
+            pushed = wxpusher_send(config, title, content)
     elif not dry:
         log("签到正常且令牌有效期充足, 按配置不推送")
 
     # 上报各账号令牌有效期与积分余额, 平台在任务列表对应列展示
-    expires_info = [{"label": r["remark"], "expires_at": r["expires_at"]}
-                    for r in results if r.get("expires_at")]
+    expires_info = []
+    for r, acc in zip(results, accounts):
+        if not r.get("expires_at"):
+            continue
+        label = r["remark"] + ("·自动续期" if acc.get("mode") == "refresh" else "")
+        expires_info.append({"label": label, "expires_at": r["expires_at"]})
     balance_info = [{"label": r["remark"], "value": r["after"]}
                     for r in results if not r.get("dry") and r.get("after") is not None]
 
@@ -565,7 +605,12 @@ def run(config):
         "message": title,
         "data": {"total": len(results), "ok": ok_count, "fail": fail_count,
                  "expires_info": expires_info, "balance_info": balance_info,
-                 "pushed": pushed},
+                 "pushed": pushed,
+                 "accounts": [{"label": r["remark"], "mode": acc.get("mode"),
+                               "ok": r.get("ok"), "expires_at": r.get("expires_at"),
+                               "rotated": bool(r.get("new_refresh")),
+                               "store_used": bool(acc.get("store_used"))}
+                              for r, acc in zip(results, accounts)]},
     }
 
 

@@ -2,6 +2,11 @@ name: workbuddy checkin
 
 on:
   workflow_dispatch:
+    inputs:
+      force:
+        description: "忽略今日已完成标记, 强制执行一次(用于验证自动续期链路)"
+        type: boolean
+        default: false
   schedule:
     # 10 个随机固定时间, 按日期轮换; 到点立即签到, 不再 sleep
     # 北京时间: 09:23 09:42 11:01 11:40 11:44 12:35 13:13 13:24 14:02 14:43
@@ -53,9 +58,10 @@ jobs:
 
       - name: pick today's fixed slot
         id: gate
-        if: steps.cache.outputs.cache-hit != 'true'
         env:
-          FORCE: ${{ github.event_name == 'workflow_dispatch' }}
+          DONE_HIT: ${{ steps.cache.outputs.cache-hit == 'true' && '1' || '0' }}
+          FORCE: ${{ github.event_name == 'workflow_dispatch' && 'true' || 'false' }}
+          FORCE_RUN: ${{ (github.event_name == 'workflow_dispatch' && inputs.force) && 'true' || 'false' }}
         run: |
           python3 - <<'PY'
           import datetime, os
@@ -70,17 +76,23 @@ jobs:
           slot_index = today.timetuple().tm_yday % 10
           slot = today.replace(hour=9) + datetime.timedelta(minutes=slot_minutes[slot_index])
 
-          force = os.environ.get("FORCE") == "true"
-          skip = 0 if (force or now >= slot) else 1
+          done_hit = os.environ.get("DONE_HIT") == "1"
+          force_time = os.environ.get("FORCE") == "true"
+          force_run = os.environ.get("FORCE_RUN") == "true"
+          if done_hit and not force_run:
+              skip = 1                      # 今天已经签过, 不再执行
+          else:
+              skip = 0 if (force_time or now >= slot) else 1
 
-          print("slot=%s now=%s force=%s skip=%d" % (
-              slot.strftime("%H:%M"), now.strftime("%H:%M"), force, skip))
+          print("slot=%s now=%s done=%s force=%s force_run=%s skip=%d" % (
+              slot.strftime("%H:%M"), now.strftime("%H:%M"), done_hit, force_time, force_run, skip))
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
               f.write("skip=%d\n" % skip)
               f.write("slot=%s\n" % slot.strftime("%H:%M"))
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
-              f.write("- 今日固定时间: %s, 当前: %s, 本次执行: %s\n" % (
-                  slot.strftime("%H:%M"), now.strftime("%H:%M"), "是" if skip == 0 else "否"))
+              f.write("- 今日固定时间: %s, 当前: %s, 今日已完成: %s, 本次执行: %s\n" % (
+                  slot.strftime("%H:%M"), now.strftime("%H:%M"),
+                  "是" if done_hit else "否", "是" if skip == 0 else "否"))
           PY
 
       - name: restore alert sent marker
@@ -141,6 +153,7 @@ jobs:
 
       - name: save done marker
         if: steps.gate.outputs.skip == '0' && steps.checkin.outcome == 'success'
+        continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: .checkin-done
@@ -156,6 +169,7 @@ jobs:
 
       - name: save alert sent marker
         if: always() && steps.gate.outputs.skip == '0' && steps.checkin.outputs.pushed == 'true'
+        continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: .alert-sent
@@ -170,6 +184,25 @@ jobs:
         with:
           path: .wb-tokens
           key: wb-tokens-${{ github.run_id }}
+
+      # 运行结果汇总: 在 Actions 页面直接看续期链路是否健康
+      - name: write summary
+        if: always() && steps.gate.outputs.skip == '0' && steps.checkin.outcome != 'skipped'
+        run: |
+          result="$(grep '^__CHECKIN_RESULT__' /tmp/checkin.log 2>/dev/null | tail -n 1 | sed 's/^__CHECKIN_RESULT__//')"
+          if [ -z "$result" ]; then exit 0; fi
+          {
+            echo "## WorkBuddy 签到结果"
+            echo ""
+            echo "**$(echo "$result" | jq -r '.message')**"
+            echo ""
+            echo "| 账号 | 令牌模式 | 结果 | accessToken 到期 | 本轮轮换 | 存储命中 |"
+            echo "|---|---|---|---|---|---|"
+            echo "$result" | jq -r '.data.accounts[]? |
+              "| \(.label) | \(if .mode=="refresh" then "自动续期" else "快照" end) | \(if .ok then "✅" else "❌" end) | \(.expires_at // "-") | \(if .rotated then "✅" else "-" end) | \(if .store_used then "✅" else "-" end) |"'
+            echo ""
+            echo "本次推送: $(echo "$result" | jq -r '.data.pushed')"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: keep alive
         if: always() && github.event_name == 'schedule'
