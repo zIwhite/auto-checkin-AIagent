@@ -74,7 +74,8 @@ def wxpusher_send(config, title, content):
     app_token = str(config.get("wxpusher_app_token") or "").strip()
     uid = str(config.get("wxpusher_uid") or "").strip()
     if not app_token or not uid:
-        return
+        log("未配置 WxPusher, 跳过推送")
+        return False
     try:
         payload = {"appToken": app_token, "uids": [uid], "topicIds": [],
                    "summary": title, "content": content.replace("\n", "<br>"),
@@ -83,9 +84,12 @@ def wxpusher_send(config, title, content):
                       headers={"Content-Type": "application/json;charset=utf-8"}, method="POST")
         with urlopen(req, timeout=10) as resp:
             rj = json.loads(resp.read().decode("utf-8", "replace"))
-        log("WxPusher 推送%s" % ("成功" if rj.get("code") == 1000 else "失败: %s" % rj.get("msg")))
+        ok = rj.get("code") == 1000
+        log("WxPusher 推送%s" % ("成功" if ok else "失败: %s" % rj.get("msg")))
+        return ok
     except Exception as e:  # noqa: BLE001
         log("WxPusher 推送异常: %s" % e)
+        return False
 
 
 def expiry_warning(expires_at):
@@ -463,8 +467,7 @@ def run(config):
         if str(os.environ.get("ALERT_SUPPRESS") or "").strip() == "1":
             log("今日已推送过通知, 本次跳过推送")
         else:
-            wxpusher_send(config, title, content)
-            pushed = True
+            pushed = wxpusher_send(config, title, content)
     elif not dry:
         log("签到正常且令牌有效期充足, 按配置不推送")
 
