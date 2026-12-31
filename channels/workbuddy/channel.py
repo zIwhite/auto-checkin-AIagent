@@ -126,6 +126,10 @@ def exchange_refresh_token(refresh_token):
     if status == 200 and access:
         return access, new_refresh, None
     msg = obj.get("msg") or obj.get("message") or body[:120]
+    if "session revoked" in str(msg).lower():
+        # 该账号在客户端里退出登录/被别处登入, 整个会话被吊销, refreshToken 一并失效
+        return None, None, ("会话已被吊销(session revoked): 该账号在客户端退出登录或被其他设备登入, "
+                            "需在一个独立环境重新登录该账号后用 WB_extract.py --refresh 重新提取")
     return None, None, "刷新失败 status=%s code=%s msg=%s" % (status, obj.get("code"), msg)
 
 
@@ -545,7 +549,9 @@ def run(config):
 
     # 401 = 令牌失效, 属于必须人工处理的情况, 按令牌模式给不同指引
     failed_modes = {acc.get("mode") for r, acc in zip(results, accounts) if r.get("ok") is False}
-    auth_failed = [r["remark"] for r in results if r.get("msg") and "401" in str(r["msg"])]
+    auth_words = ("401", "令牌失效", "会话已被吊销", "refreshToken")
+    auth_failed = [r["remark"] for r in results
+                   if r.get("ok") is False and any(w in str(r.get("msg")) for w in auth_words)]
     if auth_failed:
         title = "⚠ " + title
         lines.append("")
