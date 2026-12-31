@@ -185,6 +185,17 @@ jobs:
           path: .wb-tokens
           key: wb-tokens-${{ github.run_id }}
 
+      # 令牌缓存每天一条, 只保留最近 5 条, 避免无限增长
+      - name: prune old token caches
+        if: always() && steps.gate.outputs.skip == '0'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh cache list --repo "$GITHUB_REPOSITORY" --key wb-tokens --limit 100 --json id,createdAt \
+            | jq -r 'sort_by(.createdAt) | reverse | .[5:] | .[].id' \
+            | xargs -r -n1 gh cache delete --repo "$GITHUB_REPOSITORY"
+
       # 运行结果汇总: 在 Actions 页面直接看续期链路是否健康
       - name: write summary
         if: always() && steps.gate.outputs.skip == '0' && steps.checkin.outcome != 'skipped'
